@@ -1,364 +1,395 @@
-from datetime import datetime, time
-from zoneinfo import ZoneInfo
+import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
-from streamlit_autorefresh import st_autorefresh
 
+# ==========================================
+# 1. SAYFA AYARLARI VE GİRİŞ KONTROLÜ
+# ==========================================
 st.set_page_config(
-    page_title="BIST Katılım Profesyonel Analiz & Sanal İşlem Paneli",
+    page_title="Alışılmışın Dışı Analiz Paneli | NASDAQ & BIST",
     page_icon="🟢",
     layout="wide",
 )
 
-# Giriş bilgileri
-KULLANICI_ADI = "Cuma Babacan"
-SIFRE = "784512"
-
-# Geniş BIST katılım hisse ve BYF havuzu (.IS uzantılı)
-KATILIM_HAVUZU = [
-    {"kod": "TUPRS.IS", "ad": "Tüpraş", "tur": "Katılım Hisse"},
-    {"kod": "BIMAS.IS", "ad": "BİM Mağazalar", "tur": "Katılım Hisse"},
-    {"kod": "THYAO.IS", "ad": "Türk Hava Yolları", "tur": "Katılım Hisse"},
-    {"kod": "ASELS.IS", "ad": "Aselsan", "tur": "Katılım Hisse"},
-    {"kod": "ENKAI.IS", "ad": "Enka İnşaat", "tur": "Katılım Hisse"},
-    {"kod": "EREGL.IS", "ad": "Ereğli Demir Çelik", "tur": "Katılım Hisse"},
-    {"kod": "KCHOL.IS", "ad": "Koç Holding", "tur": "Katılım Hisse"},
-    {"kod": "SAHOL.IS", "ad": "Sabancı Holding", "tur": "Katılım Hisse"},
-    {"kod": "SASA.IS", "ad": "Sasa Polyester", "tur": "Katılım Hisse"},
-    {"kod": "HEKTS.IS", "ad": "Hektaş", "tur": "Katılım Hisse"},
-    {"kod": "PETKM.IS", "ad": "Petkim", "tur": "Katılım Hisse"},
-    {"kod": "FROTO.IS", "ad": "Ford Otosan", "tur": "Katılım Hisse"},
-    {"kod": "TOASO.IS", "ad": "Tofaş Oto", "tur": "Katılım Hisse"},
-    {"kod": "ARCLK.IS", "ad": "Arçelik", "tur": "Katılım Hisse"},
-    {"kod": "VESTL.IS", "ad": "Vestel", "tur": "Katılım Hisse"},
-    {"kod": "GUBRF.IS", "ad": "Gübre Fabrikaları", "tur": "Katılım Hisse"},
-    {"kod": "KONTR.IS", "ad": "Kontrolmatik", "tur": "Katılım Hisse"},
-    {"kod": "ODAS.IS", "ad": "Odaş Elektrik", "tur": "Katılım Hisse"},
-    {"kod": "KRDMD.IS", "ad": "Kardemir (D)", "tur": "Katılım Hisse"},
-    {"kod": "SISE.IS", "ad": "Şişecam", "tur": "Katılım Hisse"},
-    {"kod": "GLDTR.IS", "ad": "Altın Katılım BYF", "tur": "Katılım BYF"},
-    {"kod": "GMSTR.IS", "ad": "Gümüş Katılım BYF", "tur": "Katılım BYF"},
-]
+PANEL_KULLANICI = "Cuma Babacan"
+PANEL_SIFRE = "784512"
 
 if "giris_yapildi" not in st.session_state:
     st.session_state.giris_yapildi = False
 
-# Sanal işlem defteri ve sayaçlar
-if "acik_islemler" not in st.session_state:
-    st.session_state.acik_islemler = {}  # kod -> dict
-if "kapanan_islemler" not in st.session_state:
-    st.session_state.kapanan_islemler = []  # list of dict
-if "kar_adet" not in st.session_state:
-    st.session_state.kar_adet = 0
-if "zarar_adet" not in st.session_state:
-    st.session_state.zarar_adet = 0
-if "net_kar_zarar_tl" not in st.session_state:
-    st.session_state.net_kar_zarar_tl = 0.0
-
 if not st.session_state.giris_yapildi:
-    st.title("Panel Girişi")
-    st.caption("Kişisel analiz ve takip paneline erişmek için bilgilerinizi girin.")
+    st.title("🔐 Analiz Kontrol Paneli Girişi")
+    st.caption("1x Nakit • İslami Uygunluk Filtreli • API Anahtarsız NASDAQ & BIST Analiz Sistemi")
+
     with st.form("giris_formu"):
-        girilen_ad = st.text_input("Kullanıcı Adı")
-        girilen_sifre = st.text_input("Şifre", type="password")
-        gonder = st.form_submit_button("Giriş Yap")
-        if gonder:
-            if girilen_ad.strip() == KULLANICI_ADI and girilen_sifre.strip() == SIFRE:
-                st.session_state.giris_yapildi = True
-                st.rerun()
-            else:
-                st.error("Kullanıcı adı veya şifre hatalı.")
+        k_adi = st.text_input("Kullanıcı Adı")
+        sifre = st.text_input("Şifre", type="password")
+        giris_buton = st.form_submit_button("Panele Gir")
+
+    if giris_buton:
+        if k_adi.strip() == PANEL_KULLANICI and sifre.strip() == PANEL_SIFRE:
+            st.session_state.giris_yapildi = True
+            st.rerun()
+        else:
+            st.error("Kullanıcı adı veya şifre hatalı. Lütfen kontrol edin.")
     st.stop()
 
-# Başlık ve kontrol butonları
-ust_sol, ust_orta, ust_sag = st.columns([5, 2, 1])
-with ust_sol:
-    st.title("BIST Katılım Profesyonel Analiz & Simülasyon Paneli")
-    st.caption("Açılışta tek işlem • Günlük kâr veya akşam stop • Sanal otomatik al-sat ve kâr/zarar sayacı")
-with ust_orta:
-    st.write("")
-    if st.button("Sanal Sayacı Sıfırla"):
-        st.session_state.acik_islemler = {}
-        st.session_state.kapanan_islemler = []
-        st.session_state.kar_adet = 0
-        st.session_state.zarar_adet = 0
-        st.session_state.net_kar_zarar_tl = 0.0
-        st.rerun()
-with ust_sag:
-    st.write("")
+# Üst bar: Oturum bilgisi ve çıkış
+col_ust1, col_ust2 = st.columns([6, 1])
+with col_ust1:
+    st.markdown("### 🟢 Alışılmışın Dışı Rakamsal Analiz & Uygunluk Paneli (NASDAQ & BIST)")
+    st.caption("Otomatik emir yoktur • Yalnızca analiz ve kural kontrolü • API anahtarı gerektirmez")
+with col_ust2:
     if st.button("Çıkış Yap"):
         st.session_state.giris_yapildi = False
         st.rerun()
 
-# Türkiye saati ve 09:50 - 18:20 arası her 1 dakikada otomatik yenileme
-tr_simdi = datetime.now(ZoneInfo("Europe/Istanbul"))
-su_an = tr_simdi.time()
-seans_aktif = time(9, 50) <= su_an <= time(18, 20)
+st.divider()
 
-if seans_aktif:
-    st_autorefresh(interval=60 * 1000, key="bist_1dk_yenileme")
-    st.success(f"Canlı Güncelleme Aktif (09:50 - 18:20 • 1 Dakika) — Son Güncelleme: {tr_simdi.strftime('%H:%M:%S')}")
-else:
-    st.info(f"Otomatik 1 dakikalık yenileme 09:50 - 18:20 arasındadır. Şu anki saat: {tr_simdi.strftime('%H:%M:%S')}")
+# ==========================================
+# 2. VARSAYILAN HİSSE HAVUZLARI & LİSTELER
+# ==========================================
+VARSAYILAN_NASDAQ = [
+    "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "AVGO",
+    "COST", "PEP", "ADBE", "CRM", "INTC", "QCOM", "AMD", "TXN",
+    "AMAT", "MU", "ISRG", "BKNG", "PYPL", "SBUX", "MDLZ", "GILD"
+]
 
-# Yan menü ayarları
-st.sidebar.header("Sistem & Simülasyon Ayarları")
-sanal_islem_tutari = st.sidebar.number_input("İşlem Başına Sanal Tutar (TL)", min_value=100.0, max_value=1000000.0, value=10000.0, step=500.0)
-min_teyit_puani = st.sidebar.slider("Oto-Alım İçin Min. Teyit Puanı (0-100)", min_value=50, max_value=100, value=75, step=5)
-komisyon_binde = st.sidebar.number_input("Toplam Komisyon (Binde)", min_value=0.0, max_value=20.0, value=2.0, step=0.2)
-makas_yuzde = st.sidebar.number_input("Tahmini Makas / Spread (%)", min_value=0.0, max_value=5.0, value=0.25, step=0.05)
-min_odul_risk = st.sidebar.number_input("Min. Ödül / Risk Oranı", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
-max_enerji_yuzde = st.sidebar.slider("Maks. Sabah Enerji Tüketimi (%)", min_value=20, max_value=90, value=60, step=5)
-oto_sanal_aktif = st.sidebar.checkbox("Uygun Olanları Sanal Olarak Otomatik Al/Sat", value=True)
-sadece_uygun_goster = st.sidebar.checkbox("Tabloda Sadece 🟢 UYGUN Olanları Göster", value=False)
+VARSAYILAN_BIST = [
+    "THYAO.IS", "ASELS.IS", "TUPRS.IS", "BIMAS.IS", "EREGL.IS", "KCHOL.IS",
+    "SISE.IS", "FROTO.IS", "TOASO.IS", "AKBNK.IS", "GARAN.IS", "YKBNK.IS",
+    "SAHOL.IS", "SASA.IS", "HEKTS.IS", "KONTR.IS", "ENKAI.IS", "ARCLK.IS",
+    "VESTL.IS", "PETKM.IS", "MGROS.IS", "TCELL.IS", "TTKOM.IS", "PGSUS.IS"
+]
 
-toplam_maliyet_yuzde = (komisyon_binde / 10.0) + makas_yuzde
+# Bilinen İslami / Katılım hassasiyeti yüksek referans havuzu (güncel endeks/fetva kontrolü ile teyit edilmelidir)
+REFERANS_HELAL_LISTE = {
+    "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "AVGO", "COST",
+    "PEP", "ADBE", "CRM", "QCOM", "AMD", "TXN", "AMAT", "MU", "ISRG",
+    "MDLZ", "GILD",
+    "BIMAS.IS", "EREGL.IS", "SASA.IS", "HEKTS.IS", "KONTR.IS", "ENKAI.IS",
+    "ARCLK.IS", "VESTL.IS", "PETKM.IS", "MGROS.IS", "TCELL.IS", "TTKOM.IS",
+    "PGSUS.IS", "ASELS.IS"
+}
+
+# Kesin faizli bankacılık / alkol / kumar vb. sektör anahtar kelimeleri
+YASAKLI_SEKTOR_KELIMELERI = [
+    "bank", "banks", "insurance", "credit services", "asset management",
+    "capital markets", "financial", "distillers", "wineries", "breweries",
+    "gambling", "casinos", "tobacco"
+]
+
+# ==========================================
+# 3. YAN MENÜ: KURAL VE FİLTRE AYARLARI
+# ==========================================
+with st.sidebar:
+    st.header("⚙️ Analiz & Kural Parametreleri")
+    piyasa_secimi = st.multiselect(
+        "Piyasa Seçimi",
+        ["NASDAQ", "BIST"],
+        default=["NASDAQ", "BIST"]
+    )
+    donem_secimi = st.selectbox("Geçmiş Veri Penceresi", ["3mo", "6mo", "1y"], index=1)
+
+    st.subheader("1️⃣ İslami Uygunluk Kuralı")
+    sadece_islami_uygun = st.checkbox("Sadece İslami Şartlara Uygun Hisseleri Göster", value=True)
+    maks_borc_orani = st.slider("Maks. Toplam Borç / Varlık Oranı (%)", 10, 60, 33, step=1)
+    maks_faiz_getiri_orani = st.slider("Maks. Faiz/Nakit Getiri Hassasiyeti (%)", 5, 40, 33, step=1)
+    ek_helal_semboller = st.text_area(
+        "Ek Uygun Semboller (virgülle ayırın)",
+        placeholder="Örn: ALFAS.IS, SMART.IS, TSM"
+    )
+
+    st.subheader("2️⃣ Alışılmışın Dışı Rakamsal Kurallar")
+    min_rvol = st.slider("Min. Hacim Çarpanı (RVOL_20)", 0.8, 3.5, 1.35, step=0.05)
+    maks_sikisma = st.slider("Maks. Dar Bant Sıkışma Oranı", 0.40, 1.20, 0.85, step=0.05)
+    min_skor = st.slider("Yeşil Işık İçin Min. Yatırım Skoru", 50, 95, 72, step=1)
+    hedef_taban = st.slider("Min. Hedef Kâr (%)", 1.0, 4.0, 2.0, step=0.5)
+    hedef_tavan = st.slider("Maks. Hedef Kâr (%)", 3.0, 8.0, 5.0, step=0.5)
+
+    st.subheader("3️⃣ Özel Hisse Listesi (İsteğe Bağlı)")
+    ozel_kodlar = st.text_area(
+        "Kendi Sembollerin (virgülle ayırın)",
+        placeholder="Boş bırakırsan hazır NASDAQ & BIST havuzu taranır"
+    )
+
+    tarama_butonu = st.button("🚀 Analizi Çalıştır ve Sırala", type="primary", use_container_width=True)
 
 
-@st.cache_data(ttl=55)
-def toplu_veri_cek(sembol_listesi):
+# ==========================================
+# 4. YARDIMCI FONKSİYONLAR: VERİ & ANALİZ
+# ==========================================
+def sembol_listesi_hazirla() -> list[str]:
+    semboller = []
+    if ozel_kodlar.strip():
+        for ham in ozel_kodlar.replace("\n", ",").split(","):
+            s = ham.strip().upper()
+            if s:
+                semboller.append(s)
+    else:
+        if "NASDAQ" in piyasa_secimi:
+            semboller.extend(VARSAYILAN_NASDAQ)
+        if "BIST" in piyasa_secimi:
+            semboller.extend(VARSAYILAN_BIST)
+
+    # Tekrarları kaldır, sırayı koru
+    return list(dict.fromkeys(semboller))
+
+
+def islami_uygunluk_degerlendir(sembol: str, info: dict, ek_uygun_set: set[str]) -> tuple[bool, str, str]:
+    """
+    İslami uygunluğu (sektör + finansal oran + referans/ek liste) kontrol eder.
+    Dönüş: (uygun_mu, durum_etiketi, aciklama)
+    """
+    s_upper = sembol.upper()
+    sektor = str(info.get("sector") or "").lower()
+    endustri = str(info.get("industry") or "").lower()
+    metin = f"{sektor} {endustri}"
+
+    # 1. Kesin yasaklı sektör kontrolü
+    for kelime in YASAKLI_SEKTOR_KELIMELERI:
+        if kelime in metin:
+            return False, "❌ Uygun Değil", f"Sektör elemesi ({info.get('sector') or info.get('industry')})"
+
+    # 2. Finansal borç oranı kontrolü (totalDebt / totalAssets)
+    toplam_borc = info.get("totalDebt")
+    toplam_varlik = info.get("totalAssets")
+    borc_orani_yuzde = None
+    if toplam_borc is not None and toplam_varlik is not None and toplam_varlik > 0:
+        borc_orani_yuzde = (float(toplam_borc) / float(toplam_varlik)) * 100.0
+
+    # 3. Referans veya kullanıcı ek listesinde mi?
+    liste_uygun = (s_upper in REFERANS_HELAL_LISTE) or (s_upper in ek_uygun_set)
+
+    if borc_orani_yuzde is not None:
+        if borc_orani_yuzde > maks_borc_orani and not liste_uygun:
+            return False, "❌ Uygun Değil", f"Borç/Varlık %{borc_orani_yuzde:.1f} > %{maks_borc_orani}"
+        if liste_uygun or borc_orani_yuzde <= maks_borc_orani:
+            oran_notu = f"Borç/Varlık %{borc_orani_yuzde:.1f}"
+            if liste_uygun:
+                return True, "✅ İslami Uygun", f"Liste + {oran_notu} (1x Nakit)"
+            return True, "✅ İslami Uygun", f"Oran uygun ({oran_notu})"
+
+    # Bilanço verisi eksikse yalnızca referans/ek listede açıkça varsa uygun say
+    if liste_uygun:
+        return True, "✅ İslami Uygun", "Referans/Ek Helal Liste (Bilanço verisi kısmi)"
+
+    return False, "⚠️ Teyit Gerekli", "Finansal/liste verisi yetersiz"
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def hisse_analiz_et(sembol: str, donem: str, rvol_esik: float, sikisma_esik: float,
+                    min_skor_esik: int, h_min: float, h_max: float, ek_uygun_tuple: tuple[str, ...]) -> dict | None:
     try:
-        df = yf.download(
-            tickers=sembol_listesi,
-            period="10d",
-            interval="1d",
-            group_by="ticker",
-            progress=False,
-            auto_adjust=False,
-            threads=True,
+        ticker = yf.Ticker(sembol)
+        df = ticker.history(period=donem, interval="1d", auto_adjust=True)
+        if df is None or df.empty or len(df) < 25:
+            return None
+
+        df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+        if len(df) < 25:
+            return None
+
+        close = df["Close"]
+        high = df["High"]
+        low = df["Low"]
+        volume = df["Volume"]
+
+        son_fiyat = float(close.iloc[-1])
+        onceki_fiyat = float(close.iloc[-2])
+        if son_fiyat <= 0 or onceki_fiyat <= 0:
+            return None
+
+        gunluk_getiri_pct = ((son_fiyat - onceki_fiyat) / onceki_fiyat) * 100.0
+
+        # 1. Hacim Çarpanı (RVOL_20)
+        ort_hacim_20 = float(volume.iloc[-21:-1].mean())
+        son_hacim = float(volume.iloc[-1])
+        rvol_20 = (son_hacim / ort_hacim_20) if ort_hacim_20 > 0 else 0.0
+
+        # 2. Günlük aralık yüzdesi ve Dar Bant Sıkışma Oranı
+        gunluk_aralik_pct = ((high - low) / close.shift(1).replace(0, np.nan)) * 100.0
+        son_3_aralik = float(gunluk_aralik_pct.iloc[-3:].mean())
+        ort_20_aralik = float(gunluk_aralik_pct.iloc[-21:-1].mean())
+        sikisma_orani = (son_3_aralik / ort_20_aralik) if (ort_20_aralik and ort_20_aralik > 0) else 1.0
+
+        # 3. 20 günlük kanal konumu (0 = 20 gün dibi, 100 = 20 gün zirvesi)
+        dip_20 = float(low.iloc[-20:].min())
+        zirve_20 = float(high.iloc[-20:].max())
+        kanal_genisligi = max(zirve_20 - dip_20, 1e-9)
+        kanal_konumu_pct = ((son_fiyat - dip_20) / kanal_genisligi) * 100.0
+
+        # 4. Hedef ve Zarar Kes (1-3 gün penceresine uyarlanmış)
+        dinamik_hedef = float(np.clip(ort_20_aralik * 1.4, h_min, h_max))
+        dinamik_stop = float(np.clip(dinamik_hedef * 0.5, 0.8, 3.0))
+
+        # 5. Alışılmışın Dışı Rakamsal Skor (0-100)
+        skor = 0.0
+
+        # Hacim anomalisi katkısı (max 35 puan)
+        if rvol_20 >= rvol_esik:
+            skor += min(35.0, 20.0 + (rvol_20 - rvol_esik) * 15.0)
+        else:
+            skor += max(0.0, (rvol_20 / max(rvol_esik, 0.1)) * 15.0)
+
+        # Sıkışma sonrası kopuş/hazırlık katkısı (max 35 puan)
+        if sikisma_orani <= sikisma_esik:
+            skor += min(35.0, 22.0 + (sikisma_esik - sikisma_orani) * 40.0)
+        else:
+            skor += max(0.0, 15.0 - (sikisma_orani - sikisma_esik) * 20.0)
+
+        # Aşırı tek gün sıçramasında fren (max 15 puan)
+        if -2.0 <= gunluk_getiri_pct <= 6.5:
+            skor += 15.0
+        elif gunluk_getiri_pct > 6.5:
+            skor += 4.0  # Dikey sıçramada geç giriş cezası
+        else:
+            skor += 6.0
+
+        # Kanal içi konum dengesi: dip/ortadan kopuşa daha yüksek puan (max 15 puan)
+        if 25.0 <= kanal_konumu_pct <= 82.0:
+            skor += 15.0
+        elif kanal_konumu_pct > 82.0:
+            skor += 6.0
+        else:
+            skor += 8.0
+
+        skor_tam = int(round(np.clip(skor, 0, 100)))
+
+        # Info verisi (İslami uygunluk ve şirket adı için)
+        try:
+            info = ticker.info or {}
+        except Exception:
+            info = {}
+
+        piyasa_adi = "BIST" if sembol.endswith(".IS") else "NASDAQ"
+        sirket_adi = info.get("shortName") or info.get("longName") or sembol
+
+        helal_uygun, helal_etiket, helal_not = islami_uygunluk_degerlendir(
+            sembol, info, set(ek_uygun_tuple)
         )
-        return df
-    except Exception:
-        return None
 
+        tum_sartlar_tamam = bool(
+            helal_uygun
+            and (rvol_20 >= rvol_esik)
+            and (sikisma_orani <= sikisma_esik)
+            and (skor_tam >= min_skor_esik)
+            and (gunluk_getiri_pct <= 7.5)
+        )
 
-def tek_sembol_df(ham, sembol):
-    if ham is None or ham.empty:
-        return None
-    try:
-        if isinstance(ham.columns, pd.MultiIndex):
-            if sembol in ham.columns.get_level_values(0):
-                sub = ham[sembol].copy()
-            else:
-                return None
-        else:
-            sub = ham.copy()
-        if not {"High", "Low", "Close"}.issubset(set(sub.columns)):
-            return None
-        sub = sub.dropna(subset=["High", "Low", "Close"])
-        if len(sub) < 2:
-            return None
-        return sub
-    except Exception:
-        return None
+        durum_rozeti = "🟢 TÜM ŞARTLARA UYGUN" if tum_sartlar_tamam else (
+            "🟡 İZLEME / KISMİ" if helal_uygun and skor_tam >= 55 else "⚪ ŞARTLARI KARŞILAMIYOR"
+        )
 
-
-ham_veri = toplu_veri_cek([x["kod"] for x in KATILIM_HAVUZU])
-
-uygun_satirlar = []
-bekle_satirlar = []
-veri_yok_kodlar = []
-
-# Önce açık sanal pozisyonların çıkış (hedef / stop / akşam kapanış) kontrolünü yap
-for kod, poz in list(st.session_state.acik_islemler.items()):
-    sub = tek_sembol_df(ham_veri, kod)
-    if sub is None:
-        continue
-    guncel_fiyat = float(sub.iloc[-1]["Close"])
-    hedef = poz["hedef"]
-    stop = poz["stop"]
-    adet = poz["adet"]
-    giris = poz["giris"]
-
-    cikis_nedeni = None
-    cikis_fiyat = guncel_fiyat
-
-    if guncel_fiyat >= hedef:
-        cikis_nedeni = "Kâr Hedefi Tamamlandı"
-        cikis_fiyat = hedef
-    elif guncel_fiyat <= stop:
-        cikis_nedeni = "Akşam Stop Çalıştı"
-        cikis_fiyat = stop
-    elif su_an >= time(18, 0):
-        cikis_nedeni = "Seans Sonu Kapanış"
-        cikis_fiyat = guncel_fiyat
-
-    if cikis_nedeni is not None:
-        brut_kz = (cikis_fiyat - giris) * adet
-        maliyet_tl = (giris * adet + cikis_fiyat * adet) * (toplam_maliyet_yuzde / 100.0)
-        net_kz = brut_kz - maliyet_tl
-
-        st.session_state.net_kar_zarar_tl += net_kz
-        if net_kz >= 0:
-            st.session_state.kar_adet += 1
-        else:
-            st.session_state.zarar_adet += 1
-
-        st.session_state.kapanan_islemler.insert(0, {
-            "Saat": tr_simdi.strftime("%H:%M:%S"),
-            "Kod": kod,
-            "Giriş": round(giris, 2),
-            "Çıkış": round(cikis_fiyat, 2),
-            "Net K/Z (TL)": round(net_kz, 2),
-            "Sonuç": "KÂRLI" if net_kz >= 0 else "ZARAR",
-            "Neden": cikis_nedeni,
-        })
-        del st.session_state.acik_islemler[kod]
-
-# Piyasa taraması ve teyit puanı hesabı
-for item in KATILIM_HAVUZU:
-    kod = item["kod"]
-    ad = item["ad"]
-    tur = item["tur"]
-
-    sub = tek_sembol_df(ham_veri, kod)
-    if sub is None:
-        veri_yok_kodlar.append(kod)
-        continue
-
-    gecmis = sub.iloc[-6:-1] if len(sub) >= 6 else sub.iloc[:-1]
-    aralik_serisi = (gecmis["High"] - gecmis["Low"]).astype(float)
-    ogh = float(aralik_serisi.mean()) if len(aralik_serisi) > 0 else 0.0
-
-    onceki_kapanis = float(gecmis.iloc[-1]["Close"]) if len(gecmis) > 0 else float(sub.iloc[-1]["Close"])
-    son = sub.iloc[-1]
-    son_fiyat = float(son["Close"])
-    bugun_yuksek = float(son["High"])
-    bugun_dusuk = float(son["Low"])
-    bugun_aralik = max(0.0, bugun_yuksek - bugun_dusuk)
-
-    enerji_oran = (bugun_aralik / ogh * 100.0) if ogh > 0 else 999.0
-
-    risk_tutar = max(ogh * 0.30, son_fiyat * 0.008)
-    hedef_tutar = risk_tutar * min_odul_risk
-
-    stop_fiyat = max(0.01, son_fiyat - risk_tutar)
-    hedef_fiyat = son_fiyat + hedef_tutar
-
-    hedef_yuzde = (hedef_tutar / son_fiyat * 100.0) if son_fiyat > 0 else 0.0
-    maliyet_esigi = toplam_maliyet_yuzde * 3.0
-
-    enerji_ok = enerji_oran <= max_enerji_yuzde
-    maliyet_ok = hedef_yuzde >= maliyet_esigi
-    oran_ok = (hedef_tutar / risk_tutar) >= min_odul_risk if risk_tutar > 0 else False
-    kapanis_ustu_ok = son_fiyat >= onceki_kapanis
-
-    # 100 üzerinden çoklu doğrulama / teyit puanı
-    puan = 0
-    puan += 35 if enerji_ok else (15 if enerji_oran <= max_enerji_yuzde + 15 else 0)
-    puan += 25 if maliyet_ok else 0
-    puan += 25 if oran_ok else 0
-    puan += 15 if kapanis_ustu_ok else 5
-
-    uygun_mu = enerji_ok and maliyet_ok and oran_ok
-
-    # Uygun ve puanı yeterliyse sanal otomatik alım aç (her varlık için en fazla 1 açık işlem)
-    if (
-        oto_sanal_aktif
-        and uygun_mu
-        and puan >= min_teyit_puani
-        and kod not in st.session_state.acik_islemler
-        and son_fiyat > 0
-        and seans_aktif
-    ):
-        adet = sanal_islem_tutari / son_fiyat
-        st.session_state.acik_islemler[kod] = {
-            "kod": kod,
-            "ad": ad,
-            "giris": son_fiyat,
-            "hedef": hedef_fiyat,
-            "stop": stop_fiyat,
-            "adet": adet,
-            "saat": tr_simdi.strftime("%H:%M:%S"),
+        return {
+            "Uygunluk_Oncelik": 1 if tum_sartlar_tamam else (2 if helal_uygun else 3),
+            "Durum": durum_rozeti,
+            "Sembol": sembol,
+            "Piyasa": piyasa_adi,
+            "Şirket": sirket_adi,
+            "Son_Fiyat": round(son_fiyat, 2),
+            "Günlük_%": round(gunluk_getiri_pct, 2),
+            "RVOL_20": round(rvol_20, 2),
+            "Sıkışma_Oranı": round(sikisma_orani, 2),
+            "20G_Kanal_%": round(kanal_konumu_pct, 1),
+            "Hedef_%": round(dinamik_hedef, 2),
+            "Stop_%": round(dinamik_stop, 2),
+            "Tutma_Süresi": "1–3 Gün",
+            "Skor": skor_tam,
+            "İslami_Durum": helal_etiket,
+            "İslami_Not": helal_not,
         }
+    except Exception:
+        return None
 
-    # Açık sanal pozisyon varsa anlık kâr/zararı hesapla
-    if kod in st.session_state.acik_islemler:
-        poz = st.session_state.acik_islemler[kod]
-        anlik_kz = (son_fiyat - poz["giris"]) * poz["adet"]
-        sanal_durum = f"Açık ({anlik_kz:+.2f} TL)"
+
+# ==========================================
+# 5. ANALİZ ÇALIŞTIRMA VE EN ÜSTTE GÖSTERİM
+# ==========================================
+if tarama_butonu or "sonuc_df" not in st.session_state:
+    hedef_semboller = sembol_listesi_hazirla()
+    ek_set = tuple(
+        s.strip().upper()
+        for s in ek_helal_semboller.replace("\n", ",").split(",")
+        if s.strip()
+    )
+
+    kayitlar = []
+    ilerleme = st.progress(0, text="Piyasa verileri çekiliyor ve rakamsal analiz yapılıyor...")
+    toplam = max(len(hedef_semboller), 1)
+
+    for idx, sym in enumerate(hedef_semboller):
+        sonuc = hisse_analiz_et(
+            sym, donem_secimi, min_rvol, maks_sikisma,
+            min_skor, hedef_taban, hedef_tavan, ek_set
+        )
+        if sonuc is not None:
+            kayitlar.append(sonuc)
+        ilerleme.progress((idx + 1) / toplam, text=f"Taranıyor: {sym} ({idx + 1}/{toplam})")
+
+    ilerleme.empty()
+
+    if kayitlar:
+        df_sonuc = pd.DataFrame(kayitlar)
+        # Önce tüm şartlara uygun olanlar (Uygunluk_Oncelik = 1), sonra en yüksek Skor en üstte!
+        df_sonuc = df_sonuc.sort_values(
+            by=["Uygunluk_Oncelik", "Skor", "RVOL_20"],
+            ascending=[True, False, False]
+        ).reset_index(drop=True)
+
+        if sadece_islami_uygun:
+            df_sonuc = df_sonuc[df_sonuc["İslami_Durum"] == "✅ İslami Uygun"].reset_index(drop=True)
+
+        st.session_state.sonuc_df = df_sonuc
     else:
-        sanal_durum = "Pozisyon Yok"
+        st.session_state.sonuc_df = pd.DataFrame()
 
-    nedenler = []
-    if not enerji_ok:
-        nedenler.append("Enerji yüksek")
-    if not maliyet_ok:
-        nedenler.append("Hedef/maliyet dar")
-    if not oran_ok:
-        nedenler.append("Ödül/risk düşük")
-    if not kapanis_ustu_ok:
-        nedenler.append("Önceki kapanış altında")
+df_goster = st.session_state.sonuc_df
 
-    satir = {
-        "Oncelik": 1 if uygun_mu else 2,
-        "Puan": puan,
-        "Durum": "🟢 UYGUN" if uygun_mu else "🔴 BEKLE",
-        "Kod": kod,
-        "Varlık": f"{ad} ({tur})",
-        "Son Fiyat": round(son_fiyat, 2),
-        "OGH": round(ogh, 2),
-        "Enerji": f"%{enerji_oran:.0f}" if enerji_oran < 900 else "-",
-        "Hedef": round(hedef_fiyat, 2),
-        "Akşam Stop": round(stop_fiyat, 2),
-        "Sanal İşlem": sanal_durum,
-        "Not": "Tüm temel kurallar sağlandı." if uygun_mu else ", ".join(nedenler),
-    }
+if df_goster is None or df_goster.empty:
+    st.warning("Seçilen filtrelere uyan veri bulunamadı. Sol menüdeki eşik değerlerini biraz esnetip tekrar deneyebilirsin.")
+else:
+    uygun_hisseler = df_goster[df_goster["Uygunluk_Oncelik"] == 1]
 
-    if uygun_mu:
-        uygun_satirlar.append(satir)
+    # EN ÜSTTE YEŞİL IŞIK VE TAM UYGUN HİSSELER VURGUSU
+    if not uygun_hisseler.empty:
+        st.success(
+            f"🟢 **YEŞİL IŞIK AKTİF — YATIRIM ŞARTLARINI TAM KARŞILAYAN {len(uygun_hisseler)} HİSSE EN ÜSTTE LİSTELENDİ**"
+        )
+        for _, satir in uygun_hisseler.iterrows():
+            st.markdown(
+                f"""
+                <div style="border-left: 6px solid #16a34a; background-color: rgba(22, 163, 74, 0.08); padding: 12px 16px; border-radius: 6px; margin-bottom: 10px;">
+                    <strong>🟢 UYGUN: {satir['Sembol']} ({satir['Piyasa']}) — {satir['Şirket']}</strong><br>
+                    Skor: <b>{satir['Skor']}/100</b> | Fiyat: <b>{satir['Son_Fiyat']}</b> |
+                    Hacim Çarpanı (RVOL): <b>{satir['RVOL_20']}x</b> | Sıkışma Oranı: <b>{satir['Sıkışma_Oranı']}</b> |
+                    Hedef: <b>+%{satir['Hedef_%']}</b> | Zarar Kes: <b>-%{satir['Stop_%']}</b> | Süre: <b>{satir['Tutma_Süresi']}</b><br>
+                    İslami Kontrol: <b>{satir['İslami_Durum']}</b> ({satir['İslami_Not']})
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
     else:
-        bekle_satirlar.append(satir)
+        st.info("⚪ Şu an tüm yeşil ışık şartlarını aynı anda sağlayan hisse çıkmadı; aşağıdaki sıralı tabloda en yüksek skorlu adayları inceleyebilirsin.")
 
-# Uygun olanları en üste, kendi içinde Teyit Puanına göre sırala
-uygun_satirlar.sort(key=lambda x: x["Puan"], reverse=True)
-bekle_satirlar.sort(key=lambda x: x["Puan"], reverse=True)
-sirali_satirlar = uygun_satirlar + bekle_satirlar
+    # Özet metrikler
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("İncelenen Hisse", len(df_goster))
+    m2.metric("🟢 Yeşil Işık (Tam Uygun)", len(uygun_hisseler))
+    m3.metric("En Yüksek Skor", int(df_goster["Skor"].max()))
+    m4.metric("Ortalama RVOL_20", f"{df_goster['RVOL_20'].mean():.2f}x")
 
-# Açık sanal işlemlerin anlık yüzen K/Z toplamı
-acik_yuzen_kz = 0.0
-for kod, poz in st.session_state.acik_islemler.items():
-    sub = tek_sembol_df(ham_veri, kod)
-    if sub is not None:
-        guncel = float(sub.iloc[-1]["Close"])
-        acik_yuzen_kz += (guncel - poz["giris"]) * poz["adet"]
+    st.subheader("📊 Tam Sıralı Analiz Tablosu (En Uygun En Üstte)")
+    gorunecek_kolonlar = [
+        "Durum", "Sembol", "Piyasa", "Şirket", "Skor",
+        "İslami_Durum", "İslami_Not", "Son_Fiyat", "Günlük_%",
+        "RVOL_20", "Sıkışma_Oranı", "20G_Kanal_%", "Hedef_%", "Stop_%", "Tutma_Süresi"
+    ]
+    st.dataframe(df_goster[gorunecek_kolonlar], use_container_width=True, hide_index=True)
 
-# Kâr / Zarar Sayacı Alanı
-st.subheader("Canlı Kâr / Zarar Sayacı (Sanal Otomatik Sistem)")
-s1, s2, s3, s4, s5 = st.columns(5)
-s1.metric("🟢 Uygun Varlık", len(uygun_satirlar))
-s2.metric("Kârlı Kapanan İşlem", st.session_state.kar_adet)
-s3.metric("Zararlı Kapanan İşlem", st.session_state.zarar_adet)
-s4.metric("Kapanan Net K/Z", f"{st.session_state.net_kar_zarar_tl:+.2f} TL")
-s5.metric("Açık Pozisyon / Anlık K/Z", f"{len(st.session_state.acik_islemler)} ({acik_yuzen_kz:+.2f} TL)")
-
-st.divider()
-
-# Sıralı tarama tablosu
-st.subheader("1. Sıralı Tarama Tablosu (Uygun Olanlar En Üstte)")
-kaynak_liste = uygun_satirlar if sadece_uygun_goster else sirali_satirlar
-temiz_tablo = [{k: v for k, v in s.items() if k != "Oncelik"} for s in kaynak_liste]
-
-if temiz_tablo:
-    st.dataframe(pd.DataFrame(temiz_tablo), use_container_width=True, hide_index=True)
-else:
-    st.warning("Seçili kriterlere göre şu an 🟢 UYGUN varlık bulunmuyor.")
-
-if veri_yok_kodlar:
-    st.caption(f"Veri kaynağında kaydı bulunamayan semboller: {', '.join(veri_yok_kodlar)}")
-
-st.divider()
-
-# Sanal işlem defteri
-st.subheader("2. Sanal Otomatik İşlem Geçmişi")
-if st.session_state.kapanan_islemler:
-    st.dataframe(pd.DataFrame(st.session_state.kapanan_islemler), use_container_width=True, hide_index=True)
-else:
-    st.caption("Henüz hedef veya stop seviyesine ulaşıp kapanan sanal işlem bulunmuyor. Açık işlemler yukarıdaki sayaçta anlık takip ediliyor.")
-
-st.divider()
-st.caption(
-    "Uyarı: Bu paneldeki otomatik al-sat ve kâr/zarar sayacı gerçek piyasa verileriyle çalışan bir simülasyon/takip aracıdır; "
-    "kesin kâr garantisi sağlamaz ve gerçek işlemlerde zarar riski her zaman mevcuttur."
-)
+    st.caption(
+        "Uyarı: Bu panel yalnızca matematiksel gözlem ve kural kontrolü sunar; yatırım tavsiyesi değildir. "
+        "İslami uygunluk için güncel BIST Katılım / AAOIFI duyurularını ve 1x nakit disiplinini her zaman kendi onayından geçir."
+    )
+    
