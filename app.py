@@ -1,107 +1,78 @@
-import streamlit as st
-import yfinance as yf
+import requests
 import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
-import ta
+import time
+# LLM için (Örnek olarak OpenAI kullanıyoruz, kendi modelinizi de bağlayabilirsiniz)
+# import openai 
 
-# Sayfa Ayarları
-st.set_page_config(page_title="AI Trading System", layout="wide", page_icon="📈")
-st.title("📈 Nasdaq & BIST Yapay Zeka Destekli Analiz Sistemi")
+class VeriAjanı:
+    def __init__(self, api_key_nasdaq, api_key_bist):
+        self.api_key_nasdaq = api_key_nasdaq
+        self.api_key_bist = api_key_bist
 
-# Kullanıcıdan Hisse Seçimi
-st.sidebar.header("Piyasa ve Hisse Seçimi")
-market = st.sidebar.selectbox("Piyasa Seçin", ["Nasdaq (ABD)", "BIST (Türkiye)"])
+    def bist_veri_cek(self, sembol):
+        # borsapy veya benzeri bir kütüphane ile BIST verisi çekme
+        # Gerçek API entegrasyonu burada yapılacak
+        print(f"{sembol} için BIST verisi çekiliyor...")
+        # Örnek: return requests.get(f"https://api.borsa.../fiyat/{sembol}").json()
+        pass
 
-if market == "Nasdaq (ABD)":
-    ticker_input = st.sidebar.text_input("Hisse Kodu (Örn: AAPL, MSFT, TSLA)", value="AAPL").upper()
-    ticker = ticker_input
-else:
-    ticker_input = st.sidebar.text_input("Hisse Kodu (Örn: THYAO, ASELS, GARAN)", value="THYAO").upper()
-    ticker = f"{ticker_input}.IS" # BIST hisseleri Yahoo Finance'te .IS uzantısı ile çalışır
+    def nasdaq_veri_cek(self, sembol):
+        # Polygon.io veya benzeri API ile Nasdaq verisi çekme
+        print(f"{sembol} için Nasdaq verisi çekiliyor...")
+        # Örnek: return requests.get(f"https://api.polygon.io/v2/aggs/ticker/{sembol}/prev?apiKey={self.api_key_nasdaq}").json()
+        pass
 
-# Veri Çekme Fonksiyonu
-@st.cache_data
-def get_data(symbol, period="2y"):
-    try:
-        df = yf.download(symbol, period=period, interval="1d", progress=False)
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        return df
-    except Exception as e:
-        return None
+class DuyguAjanı:
+    def __init__(self):
+        pass
 
-if st.sidebar.button("Analiz Et"):
-    with st.spinner("Veriler çekiliyor ve Yapay Zeka modeli eğitiliyor..."):
-        df = get_data(ticker)
+    def haber_duygu_analizi(self, haber_metni):
+        # LLM (Büyük Dil Modeli) kullanarak haberin duygu skorunu çıkar
+        # Burada gerçek bir LLM API çağrısı yapılacak
+        print("Haber metni analiz ediliyor...")
+        # Örnek basit kural tabanlı skor (Gerçekte LLM kullanılacak)
+        if "kar" in haber_metni.lower() or "artış" in haber_metni.lower():
+            return 1.0 # Pozitif
+        elif "zarar" in haber_metni.lower() or "düşüş" in haber_metni.lower():
+            return -1.0 # Negatif
+        return 0.0
+
+class KararAjanı:
+    def __init__(self):
+        pass
+
+    def karar_ver(self, fiyat_verisi, order_flow_skoru, duygu_skoru):
+        # Klasik indikatörler yerine, Order Flow ve Duygu skorunu birleştir
+        birlesik_skor = (order_flow_skoru * 0.6) + (duygu_skoru * 0.4)
         
-        if df is None or df.empty:
-            st.error("Veri çekilemedi. Lütfen hisse kodunu kontrol edin.")
+        print(f"Birleşik Skor: {birlesik_skor}")
+        
+        if birlesik_skor > 0.5:
+            return "AL"
+        elif birlesik_skor < -0.5:
+            return "SAT"
         else:
-            # --- 1. TEKNİK GÖSTERGELERİ EKLEME ---
-            df['SMA_10'] = ta.trend.sma_indicator(df['Close'], window=10)
-            df['SMA_50'] = ta.trend.sma_indicator(df['Close'], window=50)
-            df['RSI'] = ta.momentum.rsi(df['Close'], window=14)
-            macd = ta.trend.MACD(df['Close'])
-            df['MACD'] = macd.macd()
-            df['MACD_Signal'] = macd.macd_signal()
-            
-            # --- 2. YAPAY ZEKA (MAKİNE ÖĞRENMESİ) MODELİ ---
-            # Hedef değişken: Yarın fiyat bugünden yüksek mi olacak? (1: Evet, 0: Hayır)
-            df['Target'] = np.where(df['Close'].shift(-1) > df['Close'], 1, 0)
-            
-            # Özellikler (Features)
-            features = ['SMA_10', 'SMA_50', 'RSI', 'MACD', 'MACD_Signal', 'Volume']
-            
-            # Temizlik (NaN değerleri at)
-            model_df = df.dropna().copy()
-            
-            if len(model_df) > 50:
-                X = model_df[features]
-                y = model_df['Target']
-                
-                # Train/Test Split
-                X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
-                
-                # Modeli Eğit
-                model = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
-                model.fit(X_train, y_train)
-                
-                # Test Başarısı (Backtest)
-                predictions = model.predict(X_test)
-                accuracy = accuracy_score(y_test, predictions)
-                
-                # Gelecek Tahmini (Bugünün verisiyle)
-                last_data = X.iloc[-1:]
-                future_pred = model.predict(last_data)[0]
-                prob = model.predict_proba(last_data)[0]
-                
-                # --- 3. ARAYÜZ TASARIMI ---
-                st.subheader(f"{ticker} - Fiyat Grafiği ve Göstergeler")
-                
-                # Fiyat Grafiği
-                fig = go.Figure()
-                fig.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'],
-                                             low=df['Low'], close=df['Close'], name='Fiyat'))
-                fig.add_trace(go.Scatter(x=df.index, y=df['SMA_10'], line=dict(color='orange', width=1), name='SMA 10'))
-                fig.add_trace(go.Scatter(x=df.index, y=df['SMA_50'], line=dict(color='blue', width=1), name='SMA 50'))
-                fig.update_layout(height=500, template="plotly_dark", xaxis_rangeslider_visible=False)
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # AI Tahmin Sonuçları
-                col1, col2, col3 = st.columns(3)
-                
-                with col1:
-                    st.metric(label="Model Test Başarısı (Backtest)", value=f"%{accuracy*100:.2f}")
-                with col2:
-                    st.metric(label="Yapay Zeka Yön Tahmini", value="YUKARI ⬆️" if future_pred == 1 else "AŞAĞI ⬇️")
-                with col3:
-                    st.metric(label="Tahmin Güven Oranı", value=f"%{max(prob)*100:.2f}")
-                    
-                st.warning("⚠️ **Yasal Uyarı ve Gerçeklik:** Bu sistem geçmiş verilerle eğitilmiştir. Test başarısı (örn: %55-60) geçmiş dönemi yansıtır. Hiçbir yapay zeka modeli geleceği %90 doğrulukla bilemez. Bu bir yatırım tavsiyesi değildir.")
-                
-            else:
-                st.error("Modeli eğitmek için yeterli geçmiş veri bulunamadı.")
+            return "BEKLE"
+
+# --- Sistemin Çalıştırılması ---
+if __name__ == "__main__":
+    # API anahtarlarınızı buraya girin
+    veri_ajan = VeriAjanı(api_key_nasdaq="SENIN_API_KEYIN", api_key_bist="SENIN_API_KEYIN")
+    duygu_ajan = DuyguAjanı()
+    karar_ajan = KararAjanı()
+
+    # Örnek Döngü
+    while True:
+        # 1. Veriyi Çek
+        veri_ajan.bist_veri_cek("THYAO.IS")
+        veri_ajan.nasdaq_veri_cek("AAPL")
+        
+        # 2. Haber Duygusunu Al (Örnek metin)
+        skor = duygu_ajan.haber_duygu_analizi("Şirket bu çeyrek rekor kar açıkladı.")
+        
+        # 3. Karar Ver (Order flow skoru şimdilik temsili 0.7 diyelim)
+        karar = karar_ajan.karar_ver(fiyat_verisi=None, order_flow_skoru=0.7, duygu_skoru=skor)
+        print(f"Karar: {karar}")
+        
+        # Döngüyü 1 dakika bekleterek devam et
+        time.sleep(60) 
