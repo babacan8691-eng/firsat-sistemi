@@ -1,127 +1,107 @@
+import streamlit as st
+import yfinance as yf
 import pandas as pd
 import numpy as np
-from typing import Dict, Tuple
-# Gerekli kütüphaneler: pip install pandas numpy ta requests
+import plotly.graph_objects as go
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+import ta
 
-class DinamikFirsatSistemi:
-    def __init__(self, atr_carpani: float = 2.5, mc_simulasyon_sayisi: int = 1000):
-        """
-        atr_carpani: Hedef ve stop mesafesini belirlemek için ATR çarpanı (klasik 1.5-2 yerine daha geniş).
-        mc_simulasyon_sayisi: Monte Carlo simülasyon sayısı.
-        """
-        self.atr_carpani = atr_carpani
-        self.mc_simulasyon_sayisi = mc_simulasyon_sayisi
+# Sayfa Ayarları
+st.set_page_config(page_title="AI Trading System", layout="wide", page_icon="📈")
+st.title("📈 Nasdaq & BIST Yapay Zeka Destekli Analiz Sistemi")
 
-    def hesapla_atr_ve_hacim_profili(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Klasik SMA/EMA yerine, gerçek oynaklığı (ATR) ve likidite bölgelerini (Hacim Profili) hesaplar.
-        df: 'high', 'low', 'close', 'volume' sütunlarını içermelidir.
-        """
-        # 1. ATR (Average True Range) - Son 14 periyot
-        high_low = df['high'] - df['low']
-        high_close = np.abs(df['high'] - df['close'].shift())
-        low_close = np.abs(df['low'] - df['close'].shift())
-        ranges = pd.concat([high_low, high_close, low_close], axis=1)
-        true_range = np.max(ranges, axis=1)
-        df['ATR'] = true_range.rolling(window=14).mean()
+# Kullanıcıdan Hisse Seçimi
+st.sidebar.header("Piyasa ve Hisse Seçimi")
+market = st.sidebar.selectbox("Piyasa Seçin", ["Nasdaq (ABD)", "BIST (Türkiye)"])
 
-        # 2. Basit Hacim Profili (Yaklaşık): Son N günün en çok işlem gördüğü fiyat aralıkları
-        # Fiyatı 20 kovaya bölüp, her kovadaki toplam hacmi bulalım.
-        fiyat_min, fiyat_max = df['low'].min(), df['high'].max()
-        kova_sayisi = 20
-        kova_boyu = (fiyat_max - fiyat_min) / kova_sayisi
-        df['hacim_profili_bolgesi'] = pd.cut(df['close'], bins=kova_sayisi, labels=False)
-        hacim_profili = df.groupby('hacim_profili_bolgesi')['volume'].sum().reset_index()
-        en_yogun_bolge = hacim_profili.loc[hacim_profili['volume'].idxmax()]
-        df['direnc_bolgesi'] = fiyat_min + (en_yogun_bolge['hacim_profili_bolgesi'] + 1) * kova_boyu
+if market == "Nasdaq (ABD)":
+    ticker_input = st.sidebar.text_input("Hisse Kodu (Örn: AAPL, MSFT, TSLA)", value="AAPL").upper()
+    ticker = ticker_input
+else:
+    ticker_input = st.sidebar.text_input("Hisse Kodu (Örn: THYAO, ASELS, GARAN)", value="THYAO").upper()
+    ticker = f"{ticker_input}.IS" # BIST hisseleri Yahoo Finance'te .IS uzantısı ile çalışır
 
+# Veri Çekme Fonksiyonu
+@st.cache_data
+def get_data(symbol, period="2y"):
+    try:
+        df = yf.download(symbol, period=period, interval="1d", progress=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
         return df
+    except Exception as e:
+        return None
 
-    def monte_carlo_fiyat_araligi(self, df: pd.DataFrame, gun_sayisi: int = 5) -> Dict[str, float]:
-        """
-        Geçmiş günlük getirilerin ortalaması ve standart sapmasını kullanarak,
-        gelecekteki olası fiyat aralığını simüle eder.
-        """
-        getiriler = df['close'].pct_change().dropna()
-        ortalama_getiri = getiriler.mean()
-        std_getiri = getiriler.std()
-
-        son_fiyat = df['close'].iloc[-1]
+if st.sidebar.button("Analiz Et"):
+    with st.spinner("Veriler çekiliyor ve Yapay Zeka modeli eğitiliyor..."):
+        df = get_data(ticker)
         
-        # Rastgele yürüyüş simülasyonu
-        simulasyon_sonuclari = []
-        for _ in range(self.mc_simulasyon_sayisi):
-            fiyat = son_fiyat
-            for _ in range(gun_sayisi):
-                # Normal dağılımdan rastgele bir getiri çek
-                rastgele_getiri = np.random.normal(ortalama_getiri, std_getiri)
-                fiyat *= (1 + rastgele_getiri)
-            simulasyon_sonuclari.append(fiyat)
-
-        simulasyon_sonuclari = np.array(simulasyon_sonuclari)
-        return {
-            "alt_sinir_%80": np.percentile(simulasyon_sonuclari, 10),
-            "ust_sinir_%80": np.percentile(simulasyon_sonuclari, 90),
-            "medyan_hedef": np.median(simulasyon_sonuclari)
-        }
-
-    def dinamik_kar_al_ve_stop(self, df: pd.DataFrame, giris_fiyati: float) -> pd.DataFrame:
-        """
-        Fiyat yükseldikçe stop seviyesini yukarı taşıyan (Trailing Stop) ve
-        hacim profili direncine göre kâr al seviyesi belirleyen mekanizma.
-        """
-        df = self.hesapla_atr_ve_hacim_profili(df.copy())
-        son_atr = df['ATR'].iloc[-1]
-        son_direnc = df['direnc_bolgesi'].iloc[-1]
-        
-        # Başlangıç stop seviyesi: Giriş fiyatından ATR kadar aşağı
-        stop_seviyesi = giris_fiyati - (son_atr * self.atr_carpani)
-        
-        # Kâr al hedefi: Hacim profili direnci veya Monte Carlo üst sınırı (hangisi daha yakınsa)
-        mc_hedef = self.monte_carlo_fiyat_araligi(df)['ust_sinir_%80']
-        kar_al_hedefi = min(son_direnc, mc_hedef) if son_direnc > giris_fiyati else mc_hedef
-
-        # Simülasyon: Fiyat her yükseldiğinde stop'u yukarı taşı
-        for i in range(1, len(df)):
-            guncel_fiyat = df['close'].iloc[i]
-            # Eğer fiyat yükseldiyse, stop seviyesini ATR kadar yukarı çek
-            if guncel_fiyat > giris_fiyati:
-                yeni_potansiyel_stop = guncel_fiyat - (df['ATR'].iloc[i] * self.atr_carpani)
-                stop_seviyesi = max(stop_seviyesi, yeni_potansiyel_stop)
+        if df is None or df.empty:
+            st.error("Veri çekilemedi. Lütfen hisse kodunu kontrol edin.")
+        else:
+            # --- 1. TEKNİK GÖSTERGELERİ EKLEME ---
+            df['SMA_10'] = ta.trend.sma_indicator(df['Close'], window=10)
+            df['SMA_50'] = ta.trend.sma_indicator(df['Close'], window=50)
+            df['RSI'] = ta.momentum.rsi(df['Close'], window=14)
+            macd = ta.trend.MACD(df['Close'])
+            df['MACD'] = macd.macd()
+            df['MACD_Signal'] = macd.macd_signal()
             
-            df.loc[df.index[i], 'trailing_stop'] = stop_seviyesi
-            df.loc[df.index[i], 'kar_al_hedefi'] = kar_al_hedefi
-
-        return df
-
-# --- KULLANIM ÖRNEĞİ (app.py içinde) ---
-if __name__ == "__main__":
-    # Örnek veri yükleme (Gerçekte API'den çekilecek)
-    # df = pd.read_csv("hisse_verisi.csv") 
-    # Varsayımsal bir veri seti oluşturalım
-    np.random.seed(42)
-    fiyatlar = np.cumsum(np.random.randn(100) * 0.5) + 100
-    df = pd.DataFrame({
-        'high': fiyatlar + np.random.rand(100),
-        'low': fiyatlar - np.random.rand(100),
-        'close': fiyatlar,
-        'volume': np.random.randint(1000, 10000, 100)
-    })
-
-    sistem = DinamikFirsatSistemi(atr_carpani=2.5)
-    
-    # Giriş fiyatı son kapanış olsun
-    giris_fiyati = df['close'].iloc[-1]
-    
-    # 1. Monte Carlo Aralığı
-    aralik = sistem.monte_carlo_fiyat_araligi(df, gun_sayisi=5)
-    print(f"Önümüzdeki 5 gün için %80 olasılıklı fiyat aralığı: {aralik['alt_sinir_%80']:.2f} - {aralik['ust_sinir_%80']:.2f}")
-    print(f"Medyan hedef: {aralik['medyan_hedef']:.2f}")
-
-    # 2. Dinamik Stop ve Kâr Al
-    sonuc_df = sistem.dinamik_kar_al_ve_stop(df, giris_fiyati)
-    son_satir = sonuc_df.iloc[-1]
-    print(f"\nGiriş Fiyatı: {giris_fiyati:.2f}")
-    print(f"Güncel Trailing Stop: {son_satir['trailing_stop']:.2f}")
-    print(f"Kâr Al Hedefi: {son_satir['kar_al_hedefi']:.2f}")
-    print(f"Hacim Profili Direnci: {son_satir['direnc_bolgesi']:.2f}")
+            # --- 2. YAPAY ZEKA (MAKİNE ÖĞRENMESİ) MODELİ ---
+            # Hedef değişken: Yarın fiyat bugünden yüksek mi olacak? (1: Evet, 0: Hayır)
+            df['Target'] = np.where(df['Close'].shift(-1) > df['Close'], 1, 0)
+            
+            # Özellikler (Features)
+            features = ['SMA_10', 'SMA_50', 'RSI', 'MACD', 'MACD_Signal', 'Volume']
+            
+            # Temizlik (NaN değerleri at)
+            model_df = df.dropna().copy()
+            
+            if len(model_df) > 50:
+                X = model_df[features]
+                y = model_df['Target']
+                
+                # Train/Test Split
+                X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+                
+                # Modeli Eğit
+                model = RandomForestClassifier(n_estimators=100, max_depth=5, random_state=42)
+                model.fit(X_train, y_train)
+                
+                # Test Başarısı (Backtest)
+                predictions = model.predict(X_test)
+                accuracy = accuracy_score(y_test, predictions)
+                
+                # Gelecek Tahmini (Bugünün verisiyle)
+                last_data = X.iloc[-1:]
+                future_pred = model.predict(last_data)[0]
+                prob = model.predict_proba(last_data)[0]
+                
+                # --- 3. ARAYÜZ TASARIMI ---
+                st.subheader(f"{ticker} - Fiyat Grafiği ve Göstergeler")
+                
+                # Fiyat Grafiği
+                fig = go.Figure()
+                fig.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'],
+                                             low=df['Low'], close=df['Close'], name='Fiyat'))
+                fig.add_trace(go.Scatter(x=df.index, y=df['SMA_10'], line=dict(color='orange', width=1), name='SMA 10'))
+                fig.add_trace(go.Scatter(x=df.index, y=df['SMA_50'], line=dict(color='blue', width=1), name='SMA 50'))
+                fig.update_layout(height=500, template="plotly_dark", xaxis_rangeslider_visible=False)
+                st.plotly_chart(fig, use_container_width=True)
+                
+                # AI Tahmin Sonuçları
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.metric(label="Model Test Başarısı (Backtest)", value=f"%{accuracy*100:.2f}")
+                with col2:
+                    st.metric(label="Yapay Zeka Yön Tahmini", value="YUKARI ⬆️" if future_pred == 1 else "AŞAĞI ⬇️")
+                with col3:
+                    st.metric(label="Tahmin Güven Oranı", value=f"%{max(prob)*100:.2f}")
+                    
+                st.warning("⚠️ **Yasal Uyarı ve Gerçeklik:** Bu sistem geçmiş verilerle eğitilmiştir. Test başarısı (örn: %55-60) geçmiş dönemi yansıtır. Hiçbir yapay zeka modeli geleceği %90 doğrulukla bilemez. Bu bir yatırım tavsiyesi değildir.")
+                
+            else:
+                st.error("Modeli eğitmek için yeterli geçmiş veri bulunamadı.")
