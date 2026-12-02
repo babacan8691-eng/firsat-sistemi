@@ -1,7 +1,1 @@
-streamlit
-yfinance
-pandas
-numpy
-scikit-learn
-plotly
-ta
+pip install streamlit pandas numpy plotly
