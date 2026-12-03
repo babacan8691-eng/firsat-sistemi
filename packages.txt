@@ -1,6 +1,1 @@
 
-firsat-sistemi/
-│
-├── app.py
-├── analytics.py
-└── requirements.txt
