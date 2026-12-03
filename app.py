@@ -1,342 +1,513 @@
-"""Emir akışı / mikro yapı analizleri. Girdi olarak yalnızca borsadan gelen gerçek veriyi alır."""
 import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
 
-TZ = "Europe/Istanbul"
-_erf = np.vectorize(math.erf)
+# ============================================================
+# FIR SAT-SISTEMI | iTick REST
+# Single-file GitHub layout: app.py + requirements.txt + packages.txt
+# No generated / simulated market observations are created.
+# ============================================================
 
+st.set_page_config(
+    page_title="Gerçek Piyasa Verisi | Emir Defteri",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-def norm_cdf(x):
-    return 0.5 * (1.0 + _erf(np.asarray(x, dtype=float) / math.sqrt(2.0)))
-
-
-def sgn(x, thr):
-    if x is None or not np.isfinite(x) or abs(x) < thr:
-        return 0
-    return 1 if x > 0 else -1
-
-
-def wilson(k, n, z=1.96):
-    if n == 0:
-        return (np.nan, np.nan)
-    p = k / n
-    d = 1 + z * z / n
-    c = (p + z * z / (2 * n)) / d
-    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
-    return (c - h, c + h)
-
-
-# ----------------------------------------------------------------- 1 dk mum verisi
-def klines_to_df(rows):
-    df = pd.DataFrame(rows)
-    need = ["t", "o", "h", "l", "c", "v"]
-    if df.empty or not set(need).issubset(df.columns):
-        return pd.DataFrame()
-    df = df[need].apply(pd.to_numeric, errors="coerce").dropna()
-    if df.empty:
-        return pd.DataFrame()
-    unit = "s" if df["t"].median() < 1e11 else "ms"
-    df["time"] = pd.to_datetime(df["t"], unit=unit, utc=True).dt.tz_convert(TZ)
-    df = df.sort_values("time").drop_duplicates("time").set_index("time")
-    df = df.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
-    return df[["open", "high", "low", "close", "volume"]]
+TZ = ZoneInfo("Europe/Istanbul")
+API_BASES = {
+    "Ücretsiz iTick API": "https://api-free.itick.org",
+    "Standart iTick API": "https://api.itick.org",
+}
+HTTP_TIMEOUT = 12
 
 
-def latest_session(df):
-    if df.empty:
-        return df
-    return df[df.index.date == df.index[-1].date()]
+# ----------------------------- API -----------------------------
+
+def api_get(base_url: str, endpoint: str, params: dict, token: str):
+    """Fetch one iTick REST response. No fallback data is fabricated."""
+    response = requests.get(
+        f"{base_url}{endpoint}",
+        params=params,
+        headers={"accept": "application/json", "token": token},
+        timeout=HTTP_TIMEOUT,
+    )
+
+    if response.status_code == 401:
+        raise RuntimeError("401: API anahtarı geçersiz veya süresi dolmuş.")
+    if response.status_code == 403:
+        raise RuntimeError("403: Bu uç nokta mevcut API planınızda açık olmayabilir.")
+    if response.status_code == 429:
+        raise RuntimeError("429: API istek limiti aşıldı. Limit penceresi yenilenene kadar bekleyin.")
+    response.raise_for_status()
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("API geçerli JSON yanıtı döndürmedi.") from exc
+
+    if not isinstance(payload, dict):
+        raise RuntimeError("API yanıtının üst seviyesi beklenen JSON nesnesi değil.")
+    if payload.get("code") != 0:
+        raise RuntimeError(
+            f"iTick API hata kodu: {payload.get('code')} | Mesaj: {payload.get('msg')}"
+        )
+    if payload.get("data") is None:
+        raise RuntimeError("API başarılı yanıt verdi ancak data alanı boş.")
+    return payload["data"]
 
 
-def bvc(df):
-    """Bulk Volume Classification (Easley, Lopez de Prado, O'Hara 2012): alıcı/satıcı hacim TAHMİNİ."""
-    dp = df["close"].diff()
-    day = pd.Series(df.index.date, index=df.index)
-    dp[day != day.shift()] = 0.0
-    sigma = dp.std()
-    z = pd.Series(0.0, index=df.index) if (not np.isfinite(sigma) or sigma == 0) else dp / sigma
-    z = z.fillna(0.0)
-    buy = df["volume"].values * norm_cdf(z.values)
-    out = pd.DataFrame({"buy": buy, "sell": df["volume"].values - buy}, index=df.index)
-    out["delta"] = out["buy"] - out["sell"]
-    out["cvd"] = out["delta"].cumsum()
-    return out
+# ------------------------ DATA VALIDATION -----------------------
 
+def parse_levels(levels, side):
+    """Parse API depth levels; p=price and v=volume."""
+    if not isinstance(levels, list):
+        return []
 
-def vpin_series(buy, sell, bucket_vol, n=20):
-    """Hacim kovaları üzerinden VPIN (Easley et al.). Dönüş: kova bazlı |V_buy-V_sell|/V ve n'li ortalama."""
-    if not bucket_vol or bucket_vol <= 0:
-        return pd.Series(dtype=float), pd.Series(dtype=float)
-    imb, vb, vs = [], 0.0, 0.0
-    for b, s in zip(buy, sell):
-        b, s = float(b), float(s)
-        if b + s <= 0:
+    parsed = []
+    for item in levels:
+        if not isinstance(item, dict):
             continue
-        while True:
-            room = bucket_vol - (vb + vs)
-            if b + s <= room + 1e-9:
-                vb += b
-                vs += s
-                break
-            frac = max(room, 0.0) / (b + s)
-            pb, ps = b * frac, s * frac
-            vb += pb
-            vs += ps
-            imb.append(abs(vb - vs) / bucket_vol)
-            vb = vs = 0.0
-            b -= pb
-            s -= ps
-            if b + s <= 1e-9:
-                break
-    raw = pd.Series(imb, dtype=float)
-    return raw, raw.rolling(n).mean()
+        try:
+            price = float(item["p"])
+            volume = float(item["v"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if not (math.isfinite(price) and math.isfinite(volume)):
+            continue
+        if price <= 0 or volume < 0:
+            continue
+        parsed.append({
+            "Fiyat": price,
+            "Hacim": volume,
+            "Kademe": item.get("po"),
+            "Emir sayısı": item.get("o"),
+        })
+
+    parsed.sort(key=lambda row: row["Fiyat"], reverse=(side == "bid"))
+    return parsed
 
 
-def vpin_summary(buy, sell, n=20):
-    total = float(np.sum(buy) + np.sum(sell))
-    if total <= 0:
+def parse_depth(data):
+    if not isinstance(data, dict):
+        raise ValueError("Derinlik yanıtı nesne biçiminde değil.")
+    bids = parse_levels(data.get("b"), "bid")
+    asks = parse_levels(data.get("a"), "ask")
+    return bids, asks
+
+
+def calculate_depth_metrics(bids, asks):
+    if not bids or not asks:
         return None
-    raw, vp = vpin_series(buy, sell, total / (3 * n), n)
-    vp = vp.dropna()
-    if len(vp) < 5:
+
+    best_bid = max(row["Fiyat"] for row in bids)
+    best_ask = min(row["Fiyat"] for row in asks)
+
+    if best_ask < best_bid:
+        raise ValueError(
+            "Alış fiyatı satış fiyatından yüksek görünüyor. "
+            "Veri sırası/zamanı veya API yanıtı kontrol edilmeli."
+        )
+
+    bid_volume = sum(row["Hacim"] for row in bids)
+    ask_volume = sum(row["Hacim"] for row in asks)
+    total_volume = bid_volume + ask_volume
+
+    return {
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "spread": best_ask - best_bid,
+        "mid": (best_bid + best_ask) / 2,
+        "bid_volume": bid_volume,
+        "ask_volume": ask_volume,
+        "bid_share": bid_volume / total_volume if total_volume > 0 else None,
+        "total_levels": len(bids) + len(asks),
+    }
+
+
+def parse_klines(rows):
+    required = {"t", "o", "h", "l", "c", "v"}
+    if not isinstance(rows, list) or len(rows) == 0:
+        return pd.DataFrame()
+
+    frame = pd.DataFrame(rows)
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError("Mum verisinde eksik alan(lar): " + ", ".join(sorted(missing)))
+
+    for col in ["t", "o", "h", "l", "c", "v"]:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+
+    frame = frame.dropna(subset=["t", "o", "h", "l", "c", "v"]).copy()
+    if frame.empty:
+        return pd.DataFrame()
+
+    timestamp_unit = "ms" if frame["t"].median() >= 1e11 else "s"
+    frame["Zaman"] = pd.to_datetime(
+        frame["t"], unit=timestamp_unit, utc=True, errors="coerce"
+    ).dt.tz_convert(TZ)
+
+    frame = frame.dropna(subset=["Zaman"])
+    frame = frame.sort_values("Zaman").drop_duplicates("Zaman").set_index("Zaman")
+    frame = frame.rename(columns={
+        "o": "Açılış", "h": "Yüksek", "l": "Düşük",
+        "c": "Kapanış", "v": "Hacim",
+    })
+
+    frame = frame[["Açılış", "Yüksek", "Düşük", "Kapanış", "Hacim"]].astype(float)
+
+    valid = (
+        (frame["Açılış"] > 0)
+        & (frame["Yüksek"] > 0)
+        & (frame["Düşük"] > 0)
+        & (frame["Kapanış"] > 0)
+        & (frame["Hacim"] >= 0)
+        & (frame["Yüksek"] >= frame[["Açılış", "Kapanış", "Düşük"]].max(axis=1))
+        & (frame["Düşük"] <= frame[["Açılış", "Kapanış", "Yüksek"]].min(axis=1))
+    )
+    return frame.loc[valid]
+
+
+# --------------------------- ANALYTICS --------------------------
+
+def bvc_estimate(candles):
+    """
+    BVC-style allocation inferred from candle close changes.
+    This is explicitly an estimate, never exchange-reported buyer/seller volume.
+    """
+    if candles is None or len(candles) < 3:
         return None
-    last = float(vp.iloc[-1])
-    pct = float((vp <= last).mean())
-    return {"series": vp, "last": last, "pct": pct}
 
+    delta_close = candles["Kapanış"].diff()
+    dates = pd.Series(candles.index.date, index=candles.index)
+    delta_close.loc[dates != dates.shift()] = 0.0
 
-def rogers_satchell_bp(df, win=30):
-    o, h, l, c = (np.log(df[k]) for k in ["open", "high", "low", "close"])
-    rs = (h - c) * (h - o) + (l - c) * (l - o)
-    return np.sqrt(rs.rolling(win).mean().clip(lower=0)) * 1e4
-
-
-def variance_ratio(close, q):
-    """Lo-MacKinlay varyans oranı: >1 trend/momentum, <1 ortalamaya dönüş."""
-    r = np.log(close).diff().dropna().values
-    n = len(r)
-    if n < 10 * q:
-        return None
-    mu = r.mean()
-    s1 = ((r - mu) ** 2).sum() / (n - 1)
-    rq = pd.Series(r).rolling(q).sum().dropna().values
-    m = q * (n - q + 1) * (1 - q / n)
-    sq = ((rq - q * mu) ** 2).sum() / m
-    vr = sq / s1
-    z = (vr - 1) / math.sqrt(2 * (2 * q - 1) * (q - 1) / (3 * q * n))
-    return {"q": q, "vr": vr, "z": z, "n": n}
-
-
-def volume_profile(df, nbins=40, va=0.70):
-    if df.empty:
-        return None
-    lo, hi = float(df["low"].min()), float(df["high"].max())
-    if hi <= lo:
-        return None
-    edges = np.linspace(lo, hi, nbins + 1)
-    vol = np.zeros(nbins)
-    for h, l, v in zip(df["high"].values, df["low"].values, df["volume"].values):
-        ov = np.clip(np.minimum(h, edges[1:]) - np.maximum(l, edges[:-1]), 0, None)
-        if ov.sum() > 0:
-            vol += v * ov / ov.sum()
-        else:
-            vol[min(max(np.searchsorted(edges, l) - 1, 0), nbins - 1)] += v
-    centers = (edges[:-1] + edges[1:]) / 2
-    poc = int(vol.argmax())
-    lo_i = hi_i = poc
-    acc, tot = vol[poc], vol.sum()
-    while acc < va * tot and (lo_i > 0 or hi_i < nbins - 1):
-        down = vol[lo_i - 1] if lo_i > 0 else -1
-        up = vol[hi_i + 1] if hi_i < nbins - 1 else -1
-        if up >= down:
-            hi_i += 1
-            acc += vol[hi_i]
-        else:
-            lo_i -= 1
-            acc += vol[lo_i]
-    return {"centers": centers, "vol": vol, "poc": centers[poc], "val": centers[lo_i], "vah": centers[hi_i]}
-
-
-def vwap_bands(sess):
-    tp = (sess["high"] + sess["low"] + sess["close"]) / 3
-    v = sess["volume"]
-    cv = v.cumsum().replace(0, np.nan)
-    vwap = (tp * v).cumsum() / cv
-    var = ((tp ** 2) * v).cumsum() / cv - vwap ** 2
-    return vwap, np.sqrt(var.clip(lower=0))
-
-
-def effort_result(df, win=60):
-    """Çaba (hacim) yüksek, sonuç (aralık) düşük barlar: emilim adayı."""
-    rng = (df["high"] - df["low"]) / df["close"]
-    mp = min(20, max(5, len(df) // 4))
-    vz = (df["volume"] - df["volume"].rolling(win, min_periods=mp).mean()) / df["volume"].rolling(win, min_periods=mp).std()
-    rz = (rng - rng.rolling(win, min_periods=mp).mean()) / rng.rolling(win, min_periods=mp).std()
-    return pd.DataFrame({"vol_z": vz, "range_z": rz})
-
-
-# ----------------------------------------------------------------- canlı işlem (tick)
-def ticks_to_df(ticks):
-    df = pd.DataFrame(ticks)
-    if df.empty or not {"t", "p", "v"}.issubset(df.columns):
-        return pd.DataFrame(), {"cumulative": False}
-    for c in ["t", "p", "v"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=["t", "p", "v"]).sort_values("t", kind="stable").reset_index(drop=True)
-    if df.empty:
-        return pd.DataFrame(), {"cumulative": False}
-    cumulative = False
-    if len(df) >= 20:
-        dv = df["v"].diff().dropna()
-        cumulative = bool((dv >= 0).all() and (dv > 0).mean() > 0.9)
-    df["qty"] = df["v"].diff().clip(lower=0).fillna(0) if cumulative else df["v"]
-    if "d" in df.columns:
-        raw = pd.to_numeric(df["d"], errors="coerce").map({2: 1.0, 1: -1.0})
+    sigma = delta_close.std()
+    if not np.isfinite(sigma) or sigma == 0:
+        z = np.zeros(len(candles), dtype=float)
     else:
-        raw = pd.Series(np.nan, index=df.index)
-    rule = np.sign(df["p"].diff()).replace(0, np.nan).ffill().fillna(0)
-    df["side"] = raw.fillna(rule)
-    df["side_src"] = np.where(raw.notna(), "borsa", "tick-kuralı")
-    df["price"] = df["p"]
-    df["time"] = pd.to_datetime(df["t"], unit="ms", utc=True).dt.tz_convert(TZ)
-    df["cvd"] = (df["qty"] * df["side"]).cumsum()
-    return df, {"cumulative": cumulative}
+        z = (delta_close.fillna(0.0) / sigma).to_numpy()
+
+    # Standard normal CDF, used only to classify the observed candle volume.
+    erf_values = np.vectorize(math.erf)(z / math.sqrt(2.0))
+    buy_fraction = 0.5 * (1.0 + erf_values)
+
+    result = pd.DataFrame(index=candles.index)
+    result["Tahmini alış hacmi"] = candles["Hacim"].to_numpy() * buy_fraction
+    result["Tahmini satış hacmi"] = (
+        candles["Hacim"].to_numpy() - result["Tahmini alış hacmi"].to_numpy()
+    )
+    result["Tahmini delta"] = (
+        result["Tahmini alış hacmi"] - result["Tahmini satış hacmi"]
+    )
+    return result
 
 
-def flow_windows(tdf, mins=(1, 5, 15)):
-    ref = tdf["time"].max()
-    rows = []
-    for m in mins:
-        w = tdf[tdf["time"] > ref - pd.Timedelta(minutes=m)]
-        b = w.loc[w["side"] > 0, "qty"].sum()
-        s = w.loc[w["side"] < 0, "qty"].sum()
-        u = w.loc[w["side"] == 0, "qty"].sum()
-        tot = b + s
-        rows.append({"Pencere": f"{m} dk", "Alıcı hacim": b, "Satıcı hacim": s, "Belirsiz": u,
-                     "Delta": b - s, "Delta/Hacim": (b - s) / tot if tot else np.nan, "İşlem sayısı": len(w)})
-    return pd.DataFrame(rows)
-
-
-def large_trades(tdf, q=0.95, min_n=100, minutes=15):
-    if len(tdf) < min_n:
-        return None, None
-    thr = tdf["qty"].quantile(q)
-    ref = tdf["time"].max()
-    w = tdf[(tdf["qty"] >= thr) & (tdf["time"] > ref - pd.Timedelta(minutes=minutes))]
-    return thr, w[["time", "price", "qty", "side", "side_src"]].tail(30)
-
-
-def kyle_lambda(tdf, secs=30):
-    g = tdf.set_index("time")
-    px = g["price"].resample(f"{secs}s").last().ffill()
-    q = (g["qty"] * g["side"]).resample(f"{secs}s").sum()
-    d = pd.concat([px.diff(), q], axis=1, keys=["dp", "q"]).dropna()
-    if len(d) < 20 or d["q"].var() == 0:
+def volume_profile(candles, bins=30):
+    """Distributes each candle's volume evenly over its observed high-low range."""
+    if candles is None or len(candles) < 2:
         return None
-    vq = d["q"].var()
-    slope = d["q"].cov(d["dp"]) / vq
-    resid = d["dp"] - slope * d["q"] - (d["dp"].mean() - slope * d["q"].mean())
-    se = math.sqrt(max(resid.var(), 0) / (len(d) * vq)) if vq else np.nan
-    r2 = d["q"].corr(d["dp"]) ** 2
-    return {"lambda_per_1000": slope * 1000, "t": slope / se if se else np.nan, "r2": r2, "n": len(d)}
 
-
-# ----------------------------------------------------------------- emir defteri
-def books_to_df(books):
-    rows = []
-    for b in books:
-        bids, asks = b["bids"], b["asks"]
-        if not bids or not asks:
-            continue
-        bb = max(bids, key=lambda x: x[0])
-        ab = min(asks, key=lambda x: x[0])
-        rows.append({"t": b["t"], "bb": bb[0], "bq": bb[1], "ab": ab[0], "aq": ab[1],
-                     "bsum": sum(q for _, q in bids), "asum": sum(q for _, q in asks),
-                     "nb": len(bids), "na": len(asks), "src": b.get("src", "")})
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    df["time"] = pd.to_datetime(df["t"], unit="ms", utc=True).dt.tz_convert(TZ)
-    df["mid"] = (df["bb"] + df["ab"]) / 2
-    den = (df["bq"] + df["aq"]).replace(0, np.nan)
-    df["micro"] = (df["bb"] * df["aq"] + df["ab"] * df["bq"]) / den
-    df["ofi"] = ofi_series(df)
-    return df
-
-
-def ofi_series(df):
-    """Order Flow Imbalance (Cont, Kukanov, Stoikov 2014) - en iyi alış/satış değişimlerinden."""
-    pb, qb, pa, qa = df["bb"], df["bq"], df["ab"], df["aq"]
-    pb0, qb0, pa0, qa0 = pb.shift(), qb.shift(), pa.shift(), qa.shift()
-    e = ((pb >= pb0) * qb - (pb <= pb0) * qb0 - (pa <= pa0) * qa + (pa >= pa0) * qa0).astype(float)
-    e.iloc[0] = 0.0
-    return e
-
-
-# ----------------------------------------------------------------- sinyaller
-def compute_signals(tdf, bdf, bv, thr=0.10, win_min=5):
-    S = {}
-    if tdf is not None and len(tdf) > 0:
-        ref = tdf["time"].max()
-        w = tdf[tdf["time"] > ref - pd.Timedelta(minutes=win_min)]
-        tot = w["qty"].abs().sum()
-        if tot > 0:
-            v = float((w["qty"] * w["side"]).sum() / tot)
-            S["Tick akışı (delta/hacim)"] = (v, sgn(v, thr))
-    if bdf is not None and len(bdf) > 2:
-        ref = bdf["time"].max()
-        w = bdf[bdf["time"] > ref - pd.Timedelta(minutes=win_min)]
-        den = w["ofi"].abs().sum()
-        if den > 0:
-            v = float(w["ofi"].sum() / den)
-            S["OFI (emir akışı dengesizliği)"] = (v, sgn(v, thr))
-        sp = (w["ab"] - w["bb"]).replace(0, np.nan)
-        x = float(((w["micro"] - w["mid"]) / sp).mean())
-        S["Mikrofiyat baskısı"] = (x, sgn(x, thr))
-        im = float(((w["bsum"] - w["asum"]) / (w["bsum"] + w["asum"]).replace(0, np.nan)).mean())
-        S["Derinlik dengesi"] = (im, sgn(im, thr))
-    if bv is not None and len(bv) >= 15:
-        last = bv.tail(15)
-        tot = last["buy"].sum() + last["sell"].sum()
-        if tot > 0:
-            v = float(last["delta"].sum() / tot)
-            S["1 dk bar BVC delta (tahmini)"] = (v, sgn(v, thr))
-    return S
-
-
-def composite(S):
-    signs = [s for _, s in S.values()]
-    if not signs:
+    low = float(candles["Düşük"].min())
+    high = float(candles["Yüksek"].max())
+    if not np.isfinite(low + high) or high <= low:
         return None
-    return float(np.mean(signs))
+
+    edges = np.linspace(low, high, bins + 1)
+    volumes = np.zeros(bins, dtype=float)
+
+    for bar_high, bar_low, bar_volume in zip(
+        candles["Yüksek"], candles["Düşük"], candles["Hacim"]
+    ):
+        overlap = np.clip(
+            np.minimum(bar_high, edges[1:]) - np.maximum(bar_low, edges[:-1]),
+            0,
+            None,
+        )
+        overlap_sum = overlap.sum()
+        if overlap_sum > 0:
+            volumes += bar_volume * overlap / overlap_sum
+
+    centers = (edges[:-1] + edges[1:]) / 2
+    poc_index = int(np.argmax(volumes))
+    return pd.DataFrame({
+        "Fiyat": centers,
+        "Gözlenen mum hacminden dağıtılan hacim": volumes,
+        "POC": [centers[poc_index]] * bins,
+    })
 
 
-def forward_eval(snaps, mid, horizons=(5, 15)):
-    """Kaydedilen sinyal anlarından sonraki GERÇEK orta fiyat değişimiyle isabet oranı (Wilson %95 GA)."""
-    if snaps.empty or mid is None or len(mid) < 2:
-        return pd.DataFrame()
-    mid = mid.sort_index()
-    idx = mid.index
-    rows = []
-    cols = [c for c in snaps.columns if c.startswith("s:")] + ["comp_sign"]
-    for h in horizons:
-        tgt = snaps["time"] + pd.Timedelta(minutes=h)
-        pos = idx.searchsorted(pd.DatetimeIndex(tgt), side="left")
-        ok = pos < len(idx)
-        fwd = pd.Series(np.nan, index=snaps.index)
-        now_mid = snaps["mid"].values
-        fwd[ok] = (mid.values[pos[ok]] / now_mid[ok] - 1) * 1e4
-        for c in cols:
-            sg = snaps[c]
-            m = (sg != 0) & fwd.notna() & (fwd != 0)
-            n = int(m.sum())
-            if n == 0:
-                continue
-            k = int((np.sign(fwd[m]) == sg[m]).sum())
-            lo, hi = wilson(k, n)
-            rows.append({"Gösterge": c.replace("s:", ""), "Ufuk (dk)": h, "n": n,
-                         "İsabet": k / n, "GA alt": lo, "GA üst": hi,
-                         "Ort. yönlü getiri (bp)": float((sg[m] * fwd[m]).mean())})
-    return pd.DataFrame(rows)
+# ------------------------------- UI ------------------------------
+
+st.title("Gerçek Piyasa Verisi ve Emir Defteri")
+st.caption(
+    "Kaynak: iTick REST API. Panel sentetik piyasa verisi üretmez. "
+    "Veri alınamazsa analiz gösterilmez."
+)
+
+with st.sidebar:
+    st.header("Bağlantı ayarları")
+    api_mode = st.selectbox("API adresi", list(API_BASES.keys()))
+    base_url = API_BASES[api_mode]
+    token = st.text_input("iTick API anahtarı", type="password").strip()
+    market = st.selectbox("Piyasa", ["BIST / Türkiye"], index=0)
+    symbol = st.text_input("Hisse kodu", value="THYAO").strip().upper()
+    symbol = symbol.removesuffix(".IS").strip()
+    candle_count = st.select_slider(
+        "1 dakikalık mum sayısı",
+        options=[60, 120, 180, 300, 500],
+        value=300,
+    )
+    refresh_clicked = st.button(
+        "Gerçek veriyi şimdi getir",
+        type="primary",
+        use_container_width=True,
+    )
+    st.caption(
+        "Her manuel yenileme 2 REST isteği gönderir: derinlik ve mum. "
+        "Otomatik yenileme kapalıdır; böylece ücretsiz API kotası gereksiz tüketilmez."
+    )
+
+if not token:
+    st.info("Sol menüden iTick API anahtarını girin.")
+    st.stop()
+
+if not symbol:
+    st.warning("Bir hisse kodu girin.")
+    st.stop()
+
+if not refresh_clicked:
+    st.info("API isteği göndermek için sol menüdeki 'Gerçek veriyi şimdi getir' düğmesine basın.")
+    st.stop()
+
+# Deliberately no caching: button press triggers a fresh REST request.
+# Two requests are made, and no repeated background polling is started.
+region = "TR"
+received_at = datetime.now(TZ)
+
+try:
+    with st.spinner(f"{symbol} için iTick gerçek verisi sorgulanıyor..."):
+        depth_data = api_get(
+            base_url, "/stock/depth",
+            {"region": region, "code": symbol}, token
+        )
+        kline_data = api_get(
+            base_url, "/stock/kline",
+            {"region": region, "code": symbol, "kType": "1", "limit": str(candle_count)},
+            token
+        )
+
+    bids, asks = parse_depth(depth_data)
+    candles = parse_klines(kline_data)
+
+except requests.Timeout:
+    st.error("iTick sunucusundan zamanında yanıt alınamadı. Daha sonra tekrar deneyin.")
+    st.stop()
+except requests.ConnectionError:
+    st.error("iTick sunucusuna bağlantı kurulamadı. İnternet/API adresini kontrol edin.")
+    st.stop()
+except requests.HTTPError as exc:
+    st.error(f"HTTP hatası: {exc}")
+    st.stop()
+except Exception as exc:
+    st.error(f"Veri alınamadı veya doğrulanamadı: {exc}")
+    st.stop()
+
+st.success(
+    f"API yanıtı alındı · {symbol} · Yanıtın alındığı saat: "
+    f"{received_at:%d.%m.%Y %H:%M:%S} Türkiye saati"
+)
+st.caption(
+    "Bu saat, panelin API yanıtını aldığı zamandır; borsanın her kademe için ayrı veri zamanı "
+    "sağladığı anlamına gelmez."
+)
+
+# Depth section
+st.subheader("1. Gerçek emir defteri")
+metrics = calculate_depth_metrics(bids, asks)
+
+if metrics is None:
+    st.warning(
+        "API yanıtında alış veya satış tarafı boş. "
+        "Spread ve alış payı hesaplanmadı."
+    )
+else:
+    m = st.columns(5)
+    m[0].metric("En iyi alış", f"{metrics['best_bid']:,.2f}")
+    m[1].metric("En iyi satış", f"{metrics['best_ask']:,.2f}")
+    m[2].metric("Spread", f"{metrics['spread']:,.2f}")
+    m[3].metric("Orta fiyat", f"{metrics['mid']:,.3f}")
+    m[4].metric(
+        "Alış hacmi payı",
+        f"{metrics['bid_share']:.1%}" if metrics["bid_share"] is not None else "—",
+    )
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Alış kademeleri**")
+        st.dataframe(
+            pd.DataFrame(bids).drop(columns=["Kademe", "Emir sayısı"]),
+            hide_index=True,
+            use_container_width=True,
+        )
+    with right:
+        st.markdown("**Satış kademeleri**")
+        st.dataframe(
+            pd.DataFrame(asks).drop(columns=["Kademe", "Emir sayısı"]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    depth_chart = go.Figure()
+    depth_chart.add_trace(go.Bar(
+        x=[x["Hacim"] for x in bids],
+        y=[x["Fiyat"] for x in bids],
+        orientation="h",
+        name="Alış",
+        marker_color="#16a34a",
+    ))
+    depth_chart.add_trace(go.Bar(
+        x=[x["Hacim"] for x in asks],
+        y=[x["Fiyat"] for x in asks],
+        orientation="h",
+        name="Satış",
+        marker_color="#dc2626",
+    ))
+    depth_chart.update_layout(
+        barmode="group",
+        height=430,
+        xaxis_title="API'nin bildirdiği kademe hacmi",
+        yaxis_title="Fiyat",
+        legend=dict(orientation="h"),
+    )
+    st.plotly_chart(depth_chart, use_container_width=True)
+
+    st.caption(
+        f"Alış tarafı {len(bids)} kademe, satış tarafı {len(asks)} kademe. "
+        "Alış hacmi payı yalnızca API'nin döndürdüğü kademeleri kapsar; "
+        "piyasadaki tüm emirleri temsil ettiği varsayılmaz."
+    )
+
+# Candle section
+st.divider()
+st.subheader("2. Gerçek 1 dakikalık mum verisi")
+
+if candles.empty:
+    st.warning("Mum API yanıtı boş veya doğrulama kontrollerinden geçemedi.")
+else:
+    st.caption(
+        f"Doğrulamadan geçen mum: {len(candles)} · "
+        f"Son mum zamanı: {candles.index[-1]:%d.%m.%Y %H:%M:%S %Z}"
+    )
+
+    candle_chart = go.Figure(data=[go.Candlestick(
+        x=candles.index,
+        open=candles["Açılış"],
+        high=candles["Yüksek"],
+        low=candles["Düşük"],
+        close=candles["Kapanış"],
+        name="OHLC",
+    )])
+    candle_chart.update_layout(
+        height=480,
+        xaxis_rangeslider_visible=False,
+        yaxis_title="Fiyat",
+    )
+    st.plotly_chart(candle_chart, use_container_width=True)
+
+    volume_chart = go.Figure(go.Bar(
+        x=candles.index,
+        y=candles["Hacim"],
+        name="API mum hacmi",
+    ))
+    volume_chart.update_layout(height=260, yaxis_title="Hacim")
+    st.plotly_chart(volume_chart, use_container_width=True)
+
+    st.markdown("**Son 30 mumun API verisi**")
+    st.dataframe(
+        candles.tail(30).reset_index(),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # Estimated-only analytics
+    estimated = bvc_estimate(candles)
+    if estimated is not None:
+        st.divider()
+        st.subheader("3. Mum verisinden türetilen tahminler")
+        st.warning(
+            "Aşağıdaki BVC dağılımı borsanın gerçek alıcı/satıcı yön bilgisi değildir. "
+            "Yalnızca OHLCV mum verisinden hesaplanan istatistiksel tahmindir. "
+            "Gerçek tick yönü olarak kullanılmamalıdır."
+        )
+
+        bvc_chart = go.Figure()
+        bvc_chart.add_trace(go.Bar(
+            x=estimated.index,
+            y=estimated["Tahmini alış hacmi"],
+            name="Tahmini alış",
+        ))
+        bvc_chart.add_trace(go.Bar(
+            x=estimated.index,
+            y=estimated["Tahmini satış hacmi"],
+            name="Tahmini satış",
+        ))
+        bvc_chart.update_layout(
+            barmode="stack",
+            height=320,
+            xaxis_title="Zaman",
+            yaxis_title="Tahmini hacim",
+        )
+        st.plotly_chart(bvc_chart, use_container_width=True)
+
+    profile = volume_profile(candles)
+    if profile is not None:
+        st.subheader("Hacim profili — mum aralığına dağıtılmış")
+        st.caption(
+            "Her mumun toplam hacmi, mumun düşük-yüksek fiyat aralığına eşit aralık mantığıyla "
+            "dağıtılmıştır. Bu, işlem bazlı gerçek fiyat-hacim profili değildir."
+        )
+        vp_chart = go.Figure(go.Bar(
+            x=profile["Gözlenen mum hacminden dağıtılan hacim"],
+            y=profile["Fiyat"],
+            orientation="h",
+            name="Dağıtılmış mum hacmi",
+        ))
+        vp_chart.add_hline(
+            y=float(profile["POC"].iloc[0]),
+            line_dash="dash",
+            annotation_text=f"Yaklaşık POC: {profile['POC'].iloc[0]:.2f}",
+        )
+        vp_chart.update_layout(
+            height=420,
+            xaxis_title="Dağıtılmış hacim",
+            yaxis_title="Fiyat",
+        )
+        st.plotly_chart(vp_chart, use_container_width=True)
+
+# Transparency / limitations
+with st.expander("Veri kaynağı, doğrulama ve sınırlar", expanded=False):
+    st.markdown(
+        """
+        - **Derinlik:** iTick `/stock/depth` yanıtındaki `b` (alış) ve `a` (satış) dizileri.
+        - **Kademe alanları:** `p` fiyat, `v` hacim; varsa `po` kademe ve `o` emir sayısı.
+        - **Mum:** iTick `/stock/kline` yanıtındaki `t/o/h/l/c/v` alanları.
+        - **Gerçek tick akışı:** Bu sürümde henüz yok. CVD, gerçek alıcı/satıcı işlemi,
+          gerçek OFI ve işlem yönü sinyali bu sürümde sunulmaz.
+        - **BVC ve hacim profili:** Mum verisinden türetilen tahmin/dağıtım yöntemleridir;
+          gerçek emir veya işlem yönü olarak yorumlanmamalıdır.
+        - **Yenileme:** Otomatik arka plan çağrısı yoktur. Her düğme basışı iki REST çağrısı yapar.
+        """
+    )
+
+st.caption(
+    "Bu panel veri görüntüleme ve teknik inceleme içindir; yatırım tavsiyesi veya otomatik emir sistemi değildir."
+)
