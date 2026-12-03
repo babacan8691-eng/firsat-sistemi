@@ -1,1 +1,6 @@
-/storage/emulated/0/Download/firsat_sistemi_github_ready (1)/requirements.txt
+streamlit
+numpy
+pandas
+plotly
+requests
+websocket-client
