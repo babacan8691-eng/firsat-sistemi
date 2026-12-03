@@ -1,171 +1,333 @@
+# ==========================================================
+# FIR QUANT RESEARCH V2
+# PARÇA 1/3 — VERİ ALTYAPISI
+# ==========================================================
+
+import io
+import json
 import math
 import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import requests
 import streamlit as st
+import plotly.graph_objects as go
 
-# ==========================================================
-# FIR SAT-SİSTEMİ V1
-# iTick | BIST | REAL DATA ONLY
-# ==========================================================
-
-st.set_page_config(
-    page_title="FIR SAT | Quant Research",
-    page_icon="📊",
-    layout="wide"
-)
+# -------------------- GENEL AYARLAR -----------------------
 
 TZ = ZoneInfo("Europe/Istanbul")
-DB_PATH = "firsat_research.db"
-TIMEOUT = 15
+
+APP_NAME = "FIR Quant Research V2"
+DB_PATH = "fir_quant_v2.db"
+
+REGION = "TR"
+REQUEST_TIMEOUT = 20
+
+BIST_INDEX_PERIOD = "01.10.2026 - 30.04.2027"
 
 API_BASES = {
+    "iTick resmi API": "https://api.itick.org",
     "iTick Free": "https://api-free.itick.org",
-    "iTick Standard": "https://api.itick.org"
 }
 
-# -------------------- DATABASE ----------------------------
+# -------------------- VERİTABANI --------------------------
 
-def init_db():
-    with sqlite3.connect(DB_PATH) as con:
+def db_connect():
+    return sqlite3.connect(
+        DB_PATH,
+        timeout=30
+    )
+
+
+def init_database():
+
+    with db_connect() as con:
+
         con.execute("""
-        CREATE TABLE IF NOT EXISTS market_snapshots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT,
-            timestamp TEXT,
-            price REAL,
-            bid REAL,
-            ask REAL,
-            spread REAL,
-            bid_volume REAL,
-            ask_volume REAL,
-            candle_close REAL,
-            candle_volume REAL
-        )
+            CREATE TABLE IF NOT EXISTS scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_time TEXT NOT NULL,
+                symbol_count INTEGER,
+                success_count INTEGER,
+                failed_count INTEGER,
+                source TEXT
+            )
         """)
 
         con.execute("""
-        CREATE INDEX IF NOT EXISTS idx_symbol_time
-        ON market_snapshots(symbol, timestamp)
+            CREATE TABLE IF NOT EXISTS quote_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER,
+                symbol TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                market_time TEXT,
+                last_price REAL,
+                previous_close REAL,
+                open_price REAL,
+                high_price REAL,
+                low_price REAL,
+                volume REAL,
+                amount REAL,
+                change_pct REAL,
+                source TEXT,
+                status TEXT
+            )
+        """)
+
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_quote_symbol_time
+            ON quote_snapshots(symbol, received_at)
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS research_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id INTEGER,
+                symbol TEXT NOT NULL,
+                metric_time TEXT NOT NULL,
+                entropy REAL,
+                robust_volume_z REAL,
+                parkinson_vol REAL,
+                garman_klass_vol REAL,
+                return_autocorr REAL,
+                data_quality REAL
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS universe_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                imported_at TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                index_period TEXT NOT NULL
+            )
         """)
 
 
-def save_snapshot(symbol, price, depth, candles):
-    bid = ask = spread = bv = av = None
+def save_scan_run(
+    symbol_count,
+    success_count,
+    failed_count,
+    source
+):
 
-    if depth:
-        m = depth_metrics(*depth)
+    with db_connect() as con:
 
-        if m:
-            bid = m["bid"]
-            ask = m["ask"]
-            spread = m["spread"]
-            bv = m["bid_volume"]
-            av = m["ask_volume"]
-
-    close = volume = None
-
-    if candles is not None and not candles.empty:
-        close = float(candles["Kapanış"].iloc[-1])
-        volume = float(candles["Hacim"].iloc[-1])
-
-    with sqlite3.connect(DB_PATH) as con:
-        con.execute("""
-        INSERT INTO market_snapshots
-        (symbol,timestamp,price,bid,ask,spread,
-         bid_volume,ask_volume,candle_close,candle_volume)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
+        cur = con.execute("""
+            INSERT INTO scan_runs
+            (
+                scan_time,
+                symbol_count,
+                success_count,
+                failed_count,
+                source
+            )
+            VALUES (?, ?, ?, ?, ?)
         """, (
-            symbol,
             datetime.now(TZ).isoformat(),
-            price,
-            bid,
-            ask,
-            spread,
-            bv,
-            av,
-            close,
-            volume
+            symbol_count,
+            success_count,
+            failed_count,
+            source
         ))
 
+        return cur.lastrowid
 
-def load_history(symbol, limit=1000):
-    with sqlite3.connect(DB_PATH) as con:
-        return pd.read_sql_query(
-            """
-            SELECT * FROM market_snapshots
-            WHERE symbol=?
-            ORDER BY id DESC LIMIT ?
-            """,
-            con,
-            params=(symbol, limit)
+
+def save_quote_rows(scan_id, rows):
+
+    if not rows:
+        return
+
+    with db_connect() as con:
+
+        con.executemany("""
+            INSERT INTO quote_snapshots
+            (
+                scan_id,
+                symbol,
+                received_at,
+                market_time,
+                last_price,
+                previous_close,
+                open_price,
+                high_price,
+                low_price,
+                volume,
+                amount,
+                change_pct,
+                source,
+                status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (
+                scan_id,
+                row.get("symbol"),
+                row.get("received_at"),
+                row.get("market_time"),
+                row.get("last_price"),
+                row.get("previous_close"),
+                row.get("open_price"),
+                row.get("high_price"),
+                row.get("low_price"),
+                row.get("volume"),
+                row.get("amount"),
+                row.get("change_pct"),
+                row.get("source"),
+                row.get("status")
+            )
+            for row in rows
+        ])
+
+
+# -------------------- TEMEL VERİ KONTROLLERİ --------------
+
+def to_float(value):
+
+    try:
+
+        number = float(value)
+
+        if not np.isfinite(number):
+            return None
+
+        return number
+
+    except (TypeError, ValueError):
+        return None
+
+
+def timestamp_to_istanbul(value):
+
+    number = to_float(value)
+
+    if number is None:
+        return None
+
+    try:
+
+        unit = (
+            "ms"
+            if number >= 1e11
+            else "s"
         )
 
+        dt = pd.to_datetime(
+            number,
+            unit=unit,
+            utc=True
+        )
 
-# -------------------- API ---------------------------------
+        return dt.tz_convert(TZ).isoformat()
 
-def api_get(base, endpoint, params, token):
+    except Exception:
+        return None
+
+
+def validate_ohlc(row):
+
+    o = row.get("open_price")
+    h = row.get("high_price")
+    l = row.get("low_price")
+    p = row.get("last_price")
+
+    values = [o, h, l, p]
+
+    if any(v is None for v in values):
+        return False
+
+    if any(v <= 0 for v in values):
+        return False
+
+    if h < max(o, l, p):
+        return False
+
+    if l > min(o, h, p):
+        return False
+
+    return True
+
+
+# -------------------- iTICK API ---------------------------
+
+def api_get(
+    base,
+    endpoint,
+    params,
+    token
+):
+
+    url = base.rstrip("/") + endpoint
+
     try:
+
         response = requests.get(
-            base + endpoint,
+            url,
             params=params,
             headers={
                 "accept": "application/json",
                 "token": token
             },
-            timeout=TIMEOUT
+            timeout=REQUEST_TIMEOUT
         )
 
         if response.status_code == 401:
             raise RuntimeError(
-                "API anahtarı geçersiz veya süresi dolmuş."
+                "401: API anahtarı doğrulanmadı."
             )
 
         if response.status_code == 403:
             raise RuntimeError(
-                "API planınız bu isteğe izin vermiyor."
+                "403: Bu veri abonelik planında açık olmayabilir."
             )
 
         if response.status_code == 429:
             raise RuntimeError(
-                "API istek limiti aşıldı."
+                "429: API istek sınırına ulaşıldı."
             )
 
         response.raise_for_status()
 
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "API yanıtı geçerli JSON değil."
+            ) from exc
 
         if not isinstance(payload, dict):
             raise RuntimeError(
-                "Geçersiz API yanıtı."
+                "API yanıtının ana yapısı beklenen biçimde değil."
             )
 
         if payload.get("code") != 0:
             raise RuntimeError(
-                f"iTick hata: {payload.get('code')} - "
+                "iTick kodu: "
+                f"{payload.get('code')} | "
                 f"{payload.get('msg')}"
             )
 
         if payload.get("data") is None:
             raise RuntimeError(
-                "API veri döndürmedi."
+                "API başarılı yanıt verdi ancak data alanı boş."
             )
 
         return payload["data"]
 
     except requests.Timeout as exc:
         raise RuntimeError(
-            "API zaman aşımı."
+            "iTick bağlantısı zaman aşımına uğradı."
         ) from exc
 
     except requests.ConnectionError as exc:
         raise RuntimeError(
-            "API bağlantısı kurulamadı."
+            "iTick sunucusuna bağlantı kurulamadı."
         ) from exc
 
     except requests.HTTPError as exc:
@@ -174,94 +336,1118 @@ def api_get(base, endpoint, params, token):
         ) from exc
 
 
-# -------------------- DATA PARSING -------------------------
+# -------------------- 50 HİSSELİK EVREN -------------------
 
-def parse_depth(data):
-    if not isinstance(data, dict):
+def load_universe(uploaded_file):
+
+    if uploaded_file is None:
         raise ValueError(
-            "Emir defteri biçimi geçersiz."
+            "Borsa İstanbul kaynaklı Katılım 50 CSV dosyası yüklenmedi."
         )
 
-    def parse_side(items, reverse):
-        result = []
+    try:
 
-        if not isinstance(items, list):
-            return result
+        raw = pd.read_csv(
+            uploaded_file,
+            dtype=str
+        )
 
-        for item in items:
-            try:
-                p = float(item["p"])
-                v = float(item["v"])
+    except Exception as exc:
 
-                if not np.isfinite(p) or not np.isfinite(v):
-                    continue
+        raise ValueError(
+            f"CSV dosyası okunamadı: {exc}"
+        ) from exc
 
-                if p <= 0 or v < 0:
-                    continue
+    if raw.empty:
+        raise ValueError(
+            "CSV dosyası boş."
+        )
 
-                result.append({
-                    "Fiyat": p,
-                    "Hacim": v,
-                    "Kademe": item.get("po"),
-                    "Emir": item.get("o")
-                })
+    possible_columns = [
+        "Kod",
+        "KOD",
+        "Hisse",
+        "HİSSE",
+        "Symbol",
+        "symbol",
+        "Ticker",
+        "ticker"
+    ]
 
-            except (KeyError, TypeError, ValueError):
+    selected_column = None
+
+    for col in possible_columns:
+
+        if col in raw.columns:
+            selected_column = col
+            break
+
+    if selected_column is None:
+
+        raise ValueError(
+            "CSV içinde Kod, Hisse, Symbol veya Ticker sütunu bulunamadı."
+        )
+
+    symbols = (
+        raw[selected_column]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .str.replace(".IS", "", regex=False)
+    )
+
+    symbols = [
+        s for s in symbols
+        if s and s.replace(".", "").isalnum()
+    ]
+
+    symbols = list(dict.fromkeys(symbols))
+
+    if len(symbols) != 50:
+
+        raise ValueError(
+            "Dosyada 50 farklı hisse kodu bulunmalı. "
+            f"Okunan farklı kod sayısı: {len(symbols)}"
+        )
+
+    return symbols
+
+
+def save_universe(symbols, source_name):
+
+    imported_at = datetime.now(TZ).isoformat()
+
+    with db_connect() as con:
+
+        con.executemany("""
+            INSERT INTO universe_history
+            (
+                imported_at,
+                symbol,
+                source_name,
+                index_period
+            )
+            VALUES (?, ?, ?, ?)
+        """, [
+            (
+                imported_at,
+                symbol,
+                source_name,
+                BIST_INDEX_PERIOD
+            )
+            for symbol in symbols
+        ])
+
+
+# -------------------- TOPLU FİYAT VERİSİ ------------------
+
+def normalize_quote_item(symbol, item, source):
+
+    received_at = datetime.now(TZ).isoformat()
+
+    if not isinstance(item, dict):
+
+        return {
+            "symbol": symbol,
+            "received_at": received_at,
+            "market_time": None,
+            "last_price": None,
+            "previous_close": None,
+            "open_price": None,
+            "high_price": None,
+            "low_price": None,
+            "volume": None,
+            "amount": None,
+            "change_pct": None,
+            "source": source,
+            "status": "INVALID_RESPONSE"
+        }
+
+    row = {
+        "symbol": str(
+            item.get("s", symbol)
+        ),
+
+        "received_at": received_at,
+
+        "market_time": timestamp_to_istanbul(
+            item.get("t")
+        ),
+
+        "last_price": to_float(
+            item.get("ld", item.get("p"))
+        ),
+
+        "previous_close": to_float(
+            item.get("p")
+        ),
+
+        "open_price": to_float(
+            item.get("o")
+        ),
+
+        "high_price": to_float(
+            item.get("h")
+        ),
+
+        "low_price": to_float(
+            item.get("l")
+        ),
+
+        "volume": to_float(
+            item.get("v")
+        ),
+
+        "amount": to_float(
+            item.get("tu")
+        ),
+
+        "change_pct": to_float(
+            item.get("chp")
+        ),
+
+        "source": source,
+
+        "status": "RECEIVED"
+    }
+
+    if row["last_price"] is None:
+        row["status"] = "MISSING_LAST_PRICE"
+
+    elif row["last_price"] <= 0:
+        row["status"] = "INVALID_LAST_PRICE"
+
+    elif not validate_ohlc(row):
+        row["status"] = "OHLC_VALIDATION_FAILED"
+
+    elif row["volume"] is not None and row["volume"] < 0:
+        row["status"] = "INVALID_VOLUME"
+
+    return row
+
+
+def normalize_batch_response(data, symbols, source):
+
+    items = []
+
+    if isinstance(data, list):
+
+        for item in data:
+
+            if not isinstance(item, dict):
                 continue
 
-        return sorted(
-            result,
-            key=lambda x: x["Fiyat"],
-            reverse=reverse
+            symbol = str(
+                item.get("s", "")
+            ).upper()
+
+            if symbol:
+                items.append(
+                    normalize_quote_item(
+                        symbol,
+                        item,
+                        source
+                    )
+                )
+
+    elif isinstance(data, dict):
+
+        if any(
+            key in data
+            for key in ["s", "ld", "p", "o", "h", "l"]
+        ):
+
+            symbol = str(
+                data.get("s", symbols[0])
+            ).upper()
+
+            items.append(
+                normalize_quote_item(
+                    symbol,
+                    data,
+                    source
+                )
+            )
+
+        else:
+
+            for symbol, item in data.items():
+
+                items.append(
+                    normalize_quote_item(
+                        str(symbol).upper(),
+                        item,
+                        source
+                    )
+                )
+
+    else:
+
+        raise ValueError(
+            "Toplu fiyat yanıtının biçimi tanınmadı."
         )
 
-    return (
-        parse_side(data.get("b"), True),
-        parse_side(data.get("a"), False)
+    return items
+
+
+def fetch_batch_quotes(
+    base,
+    token,
+    symbols
+):
+
+    data = api_get(
+        base,
+        "/stock/quotes",
+        {
+            "region": REGION,
+            "codes": ",".join(symbols)
+        },
+        token
+    )
+
+    return normalize_batch_response(
+        data,
+        symbols,
+        base
     )
 
 
-def depth_metrics(bids, asks):
-    if not bids or not asks:
+# -------------------- MATEMATİKSEL YÖNTEMLER --------------
+
+def robust_zscore(series, window=30):
+
+    median = series.rolling(
+        window,
+        min_periods=max(10, window // 2)
+    ).median()
+
+    mad = series.rolling(
+        window,
+        min_periods=max(10, window // 2)
+    ).apply(
+        lambda values: np.median(
+            np.abs(values - np.median(values))
+        ),
+        raw=True
+    )
+
+    denominator = 1.4826 * mad
+
+    return (
+        (series - median)
+        / denominator.replace(0, np.nan)
+    )
+
+
+def shannon_entropy(values, bins=10):
+
+    clean = np.asarray(
+        values,
+        dtype=float
+    )
+
+    clean = clean[
+        np.isfinite(clean)
+    ]
+
+    if len(clean) < 20:
+        return np.nan
+
+    hist, _ = np.histogram(
+        clean,
+        bins=bins
+    )
+
+    total = hist.sum()
+
+    if total == 0:
+        return np.nan
+
+    probabilities = (
+        hist[hist > 0] / total
+    )
+
+    return float(
+        -np.sum(
+            probabilities
+            * np.log(probabilities)
+        )
+    )
+
+
+def parkinson_volatility(df, window=20):
+
+    ratio = np.log(
+        df["Yüksek"] / df["Düşük"]
+    )
+
+    variance = (
+        ratio.pow(2)
+        .rolling(window)
+        .mean()
+        / (4 * np.log(2))
+    )
+
+    return np.sqrt(
+        variance.clip(lower=0)
+    )
+
+
+def garman_klass_volatility(df, window=20):
+
+    hl = np.log(
+        df["Yüksek"] / df["Düşük"]
+    )
+
+    co = np.log(
+        df["Kapanış"] / df["Açılış"]
+    )
+
+    variance = (
+        0.5 * hl.pow(2)
+        - (2 * np.log(2) - 1) * co.pow(2)
+    )
+
+    rolling_variance = (
+        variance
+        .rolling(window)
+        .mean()
+    )
+
+    return np.sqrt(
+        rolling_variance.clip(lower=0)
+    )
+
+
+def calculate_research_metrics(df):
+
+    if df is None or len(df) < 40:
+        return pd.DataFrame()
+
+    x = df.copy()
+
+    x["Log Getiri"] = np.log(
+        x["Kapanış"]
+        / x["Kapanış"].shift(1)
+    )
+
+    x["Hacim Robust Z"] = robust_zscore(
+        x["Hacim"],
+        30
+    )
+
+    x["Parkinson Vol"] = (
+        parkinson_volatility(x, 20)
+    )
+
+    x["Garman Klass Vol"] = (
+        garman_klass_volatility(x, 20)
+    )
+
+    x["Getiri Otokorelasyon"] = (
+        x["Log Getiri"]
+        .rolling(30)
+        .corr(
+            x["Log Getiri"].shift(1)
+        )
+    )
+
+    x["Getiri Entropisi"] = (
+        x["Log Getiri"]
+        .rolling(30)
+        .apply(
+            shannon_entropy,
+            raw=True
+        )
+    )
+
+    return x # ==========================================================
+# FIR QUANT RESEARCH V2
+# PARÇA 2/3 — OTOMATİK TARAMA VE VERİ KALİTESİ
+# ==========================================================
+
+# -------------------- TOPLU SORGU SINIRI -----------------
+
+def chunk_symbols(symbols, chunk_size):
+
+    return [
+        symbols[i:i + chunk_size]
+        for i in range(0, len(symbols), chunk_size)
+    ]
+
+
+def fetch_universe_quotes(
+    base,
+    token,
+    symbols,
+    batch_size
+):
+
+    all_rows = []
+    errors = []
+
+    groups = chunk_symbols(
+        symbols,
+        batch_size
+    )
+
+    for group in groups:
+
+        try:
+
+            data = api_get(
+                base,
+                "/stock/quotes",
+                {
+                    "region": REGION,
+                    "codes": ",".join(group)
+                },
+                token
+            )
+
+            rows = normalize_batch_response(
+                data,
+                group,
+                base
+            )
+
+            returned = {
+                str(row["symbol"]).upper()
+                for row in rows
+            }
+
+            all_rows.extend(rows)
+
+            # API'nin yanıtında bulunmayan kodları
+            # veri yok olarak işaretle.
+            for symbol in group:
+
+                if symbol.upper() not in returned:
+
+                    all_rows.append({
+                        "symbol": symbol,
+                        "received_at": datetime.now(TZ).isoformat(),
+                        "market_time": None,
+                        "last_price": None,
+                        "previous_close": None,
+                        "open_price": None,
+                        "high_price": None,
+                        "low_price": None,
+                        "volume": None,
+                        "amount": None,
+                        "change_pct": None,
+                        "source": base,
+                        "status": "NOT_RETURNED"
+                    })
+
+        except Exception as exc:
+
+            errors.append({
+                "symbols": ", ".join(group),
+                "error": str(exc)
+            })
+
+            for symbol in group:
+
+                all_rows.append({
+                    "symbol": symbol,
+                    "received_at": datetime.now(TZ).isoformat(),
+                    "market_time": None,
+                    "last_price": None,
+                    "previous_close": None,
+                    "open_price": None,
+                    "high_price": None,
+                    "low_price": None,
+                    "volume": None,
+                    "amount": None,
+                    "change_pct": None,
+                    "source": base,
+                    "status": "REQUEST_FAILED"
+                })
+
+    return all_rows, errors
+
+
+# -------------------- VERİ YAŞI ---------------------------
+
+def calculate_quote_age(market_time):
+
+    if not market_time:
         return None
 
-    bid = max(x["Fiyat"] for x in bids)
-    ask = min(x["Fiyat"] for x in asks)
+    try:
 
-    if ask < bid:
+        dt = datetime.fromisoformat(
+            market_time
+        )
+
+        if dt.tzinfo is None:
+            return None
+
+        now = datetime.now(TZ)
+
+        return (
+            now - dt.astimezone(TZ)
+        ).total_seconds()
+
+    except Exception:
         return None
 
-    bv = sum(x["Hacim"] for x in bids)
-    av = sum(x["Hacim"] for x in asks)
 
-    total = bv + av
+def add_quality_fields(rows):
+
+    output = []
+
+    for original in rows:
+
+        row = dict(original)
+
+        age = calculate_quote_age(
+            row.get("market_time")
+        )
+
+        row["veri_yasi_saniye"] = (
+            round(age, 1)
+            if age is not None
+            else None
+        )
+
+        if age is None:
+
+            row["zaman_kontrol"] = "ZAMAN DAMGASI YOK"
+
+        elif age < -2:
+
+            row["zaman_kontrol"] = "GELECEK ZAMAN"
+
+        elif age > 300:
+
+            row["zaman_kontrol"] = "ESKİ VERİ"
+
+        else:
+
+            row["zaman_kontrol"] = "ZAMAN DAMGASI MAKUL"
+
+        row["veri_kontrol"] = row.get(
+            "status",
+            "UNKNOWN"
+        )
+
+        output.append(row)
+
+    return output
+
+
+# -------------------- TARAMA ÇALIŞTIR ---------------------
+
+def perform_scan(
+    base,
+    token,
+    symbols,
+    batch_size
+):
+
+    rows, errors = fetch_universe_quotes(
+        base,
+        token,
+        symbols,
+        batch_size
+    )
+
+    rows = add_quality_fields(rows)
+
+    successful = sum(
+        1 for row in rows
+        if row["status"] == "RECEIVED"
+    )
+
+    failed = len(rows) - successful
+
+    scan_id = save_scan_run(
+        symbol_count=len(symbols),
+        success_count=successful,
+        failed_count=failed,
+        source=base
+    )
+
+    save_quote_rows(
+        scan_id,
+        rows
+    )
 
     return {
-        "bid": bid,
-        "ask": ask,
-        "spread": ask - bid,
-        "mid": (bid + ask) / 2,
-
-        "micro": (
-            bid * av + ask * bv
-        ) / total if total else None,
-
-        "bid_volume": bv,
-        "ask_volume": av,
-
-        "imbalance": (
-            (bv - av) / total
-            if total else None
-        ),
-
-        "bid_share": (
-            bv / total
-            if total else None
-        )
+        "scan_id": scan_id,
+        "rows": rows,
+        "errors": errors,
+        "successful": successful,
+        "failed": failed,
+        "scan_time": datetime.now(TZ).isoformat()
     }
 
 
-def parse_candles(data):
+# -------------------- SON TARAMA KAYITLARI ---------------
+
+def load_recent_scans(limit=100):
+
+    with db_connect() as con:
+
+        return pd.read_sql_query(
+            """
+            SELECT *
+            FROM scan_runs
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            con,
+            params=(limit,)
+        )
+
+
+def load_latest_quotes():
+
+    with db_connect() as con:
+
+        return pd.read_sql_query(
+            """
+            SELECT q.*
+            FROM quote_snapshots q
+            INNER JOIN (
+                SELECT symbol, MAX(id) AS max_id
+                FROM quote_snapshots
+                GROUP BY symbol
+            ) latest
+            ON q.id = latest.max_id
+            ORDER BY q.symbol
+            """
+            ,
+            con
+        )
+
+
+# ==========================================================
+# KULLANICI ARAYÜZÜ
+# ==========================================================
+
+init_database()
+
+st.title("📊 FIR QUANT RESEARCH V2")
+
+st.caption(
+    "iTick | BIST | Katılım endeksi evreni | "
+    "Salt okunur piyasa verisi araştırması"
+)
+
+with st.sidebar:
+
+    st.header("Veri bağlantısı")
+
+    api_mode = st.selectbox(
+        "iTick API sunucusu",
+        list(API_BASES.keys())
+    )
+
+    base = API_BASES[api_mode]
+
+    try:
+
+        saved_token = st.secrets.get(
+            "ITICK_TOKEN",
+            ""
+        )
+
+    except Exception:
+
+        saved_token = ""
+
+    token = st.text_input(
+        "iTick API anahtarı",
+        value=saved_token,
+        type="password"
+    ).strip()
+
+    st.divider()
+
+    st.header("Hisse evreni")
+
+    uploaded_file = st.file_uploader(
+        "Resmî Katılım 50 CSV dosyası",
+        type=["csv"]
+    )
+
+    if uploaded_file is not None:
+
+        try:
+
+            symbols = load_universe(
+                uploaded_file
+            )
+
+            st.session_state[
+                "universe_symbols"
+            ] = symbols
+
+            st.session_state[
+                "universe_source"
+            ] = uploaded_file.name
+
+            st.success(
+                f"{len(symbols)} farklı kod okundu."
+            )
+
+        except Exception as exc:
+
+            st.error(str(exc))
+
+    symbols = st.session_state.get(
+        "universe_symbols",
+        []
+    )
+
+    if symbols:
+
+        st.caption(
+            f"Kaynak dosya: "
+            f"{st.session_state.get('universe_source', 'Bilinmiyor')}"
+        )
+
+        st.caption(
+            f"Endeks dönemi: {BIST_INDEX_PERIOD}"
+        )
+
+        if st.button(
+            "Hisse listesini kaydet",
+            use_container_width=True
+        ):
+
+            save_universe(
+                symbols,
+                st.session_state.get(
+                    "universe_source",
+                    "CSV"
+                )
+            )
+
+            st.success(
+                "Hisse listesi yerel veritabanına kaydedildi."
+            )
+
+    st.divider()
+
+    st.header("Sorgu ayarları")
+
+    plan_limit = st.selectbox(
+        "iTick toplu sorgu paket sınırı",
+        options={
+            "Base — 10": 10,
+            "Professional — 20": 20,
+            "Premium — 50": 50
+        },
+        index=0
+    )
+
+    batch_size = plan_limit
+
+    st.caption(
+        "Burada seçilen sınır hesabının gerçek aboneliğini "
+        "değiştirmez. Hesap planınla aynı olmalıdır."
+    )
+
+    auto_scan = st.checkbox(
+        "Otomatik tarama",
+        value=False
+    )
+
+    refresh_seconds = st.selectbox(
+        "Tarama aralığı",
+        options=[60, 120, 300, 600],
+        format_func=lambda x: f"{x} saniye",
+        index=2
+    )
+
+    st.caption(
+        "Otomatik tarama açıkken her yenilemede yeni API "
+        "istekleri yapılır. Kota ve abonelik sınırlarını kontrol et."
+    )
+
+
+# -------------------- EVREN KONTROLÜ ----------------------
+
+st.header("1. Hisse evreni")
+
+if not symbols:
+
+    st.warning(
+        "Tarama için resmî kaynaktan alınmış 50 kodlu CSV dosyasını yükle."
+    )
+
+    st.stop()
+
+st.write(
+    f"**Yüklenen hisse sayısı:** {len(symbols)}"
+)
+
+st.write(
+    f"**Liste kaynağı:** "
+    f"{st.session_state.get('universe_source', 'CSV')}"
+)
+
+st.dataframe(
+    pd.DataFrame({
+        "Hisse kodu": symbols
+    }),
+    hide_index=True,
+    use_container_width=True
+)
+
+
+# -------------------- API BAĞLANTISI ----------------------
+
+st.divider()
+
+st.header("2. Piyasa verisi taraması")
+
+if not token:
+
+    st.warning(
+        "iTick API anahtarı girilmedi."
+    )
+
+    st.stop()
+
+
+def show_scan_result(result):
+
+    rows = result["rows"]
+
+    df = pd.DataFrame(rows)
+
+    st.session_state[
+        "latest_scan_result"
+    ] = result
+
+    a, b, c, d = st.columns(4)
+
+    a.metric(
+        "Toplam kod",
+        len(symbols)
+    )
+
+    b.metric(
+        "Başarılı yanıt",
+        result["successful"]
+    )
+
+    c.metric(
+        "Başarısız / eksik",
+        result["failed"]
+    )
+
+    d.metric(
+        "Tarama numarası",
+        result["scan_id"]
+    )
+
+    st.caption(
+        f"Tarama zamanı: {result['scan_time']}"
+    )
+
+    st.subheader(
+        "Tarama sonuçları"
+    )
+
+    display_columns = [
+        "symbol",
+        "last_price",
+        "previous_close",
+        "open_price",
+        "high_price",
+        "low_price",
+        "volume",
+        "amount",
+        "change_pct",
+        "market_time",
+        "veri_yasi_saniye",
+        "zaman_kontrol",
+        "status"
+    ]
+
+    available_columns = [
+        col for col in display_columns
+        if col in df.columns
+    ]
+
+    st.dataframe(
+        df[available_columns],
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader(
+        "Veri kalite dağılımı"
+    )
+
+    quality_counts = (
+        df["status"]
+        .value_counts()
+        .rename_axis("Durum")
+        .reset_index(name="Hisse sayısı")
+    )
+
+    st.dataframe(
+        quality_counts,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader(
+        "API istek hataları"
+    )
+
+    if result["errors"]:
+
+        st.dataframe(
+            pd.DataFrame(
+                result["errors"]
+            ),
+            hide_index=True,
+            use_container_width=True
+        )
+
+    else:
+
+        st.success(
+            "Gruplar için API isteği hatası bildirilmedi."
+        )
+
+    st.caption(
+        "Başarılı API yanıtı, verinin gecikmesiz olduğunu kanıtlamaz. "
+        "Zaman damgası ve abonelik kapsamı ayrıca doğrulanmalıdır."
+    )
+
+
+def run_scan_now():
+
+    with st.spinner(
+        "Hisseler iTick üzerinden taranıyor..."
+    ):
+
+        result = perform_scan(
+            base,
+            token,
+            symbols,
+            batch_size
+        )
+
+    show_scan_result(result)
+
+
+# -------------------- MANUEL / OTOMATİK -------------------
+
+if auto_scan:
+
+    st.info(
+        f"Otomatik tarama açık. Yaklaşık her "
+        f"{refresh_seconds} saniyede bir yeni sorgu yapılır."
+    )
+
+    @st.fragment(
+        run_every=refresh_seconds
+    )
+    def automatic_scan_fragment():
+
+        run_scan_now()
+
+    automatic_scan_fragment()
+
+else:
+
+    if st.button(
+        "50 HİSSEYİ ŞİMDİ TARA",
+        type="primary",
+        use_container_width=True
+    ):
+
+        run_scan_now()
+
+    previous_result = st.session_state.get(
+        "latest_scan_result"
+    )
+
+    if previous_result:
+
+        show_scan_result(
+            previous_result
+        )
+
+
+# -------------------- GEÇMİŞ TARAMALAR --------------------
+
+st.divider()
+
+st.header("3. Tarama geçmişi")
+
+scan_history = load_recent_scans(
+    limit=100
+)
+
+if scan_history.empty:
+
+    st.info(
+        "Henüz tarama geçmişi bulunmuyor."
+    )
+
+else:
+
+    st.dataframe(
+        scan_history,
+        hide_index=True,
+        use_container_width=True
+    )
+
+
+# -------------------- SON KAYITLAR ------------------------
+
+st.divider()
+
+st.header("4. Son kaydedilmiş fiyat verileri")
+
+latest_quotes = load_latest_quotes()
+
+if latest_quotes.empty:
+
+    st.info(
+        "Henüz fiyat kaydı bulunmuyor."
+    )
+
+else:
+
+    st.dataframe(
+        latest_quotes,
+        hide_index=True,
+        use_container_width=True
+    )
+
+
+# -------------------- SINIRLAR ----------------------------
+
+st.divider()
+
+st.caption(
+    "Bu bölüm yalnızca piyasa verilerini toplar ve görüntüler. "
+    "Hisseleri yatırım açısından sıralamaz, alım-satım sinyali "
+    "üretmez ve İslami uygunluk kararı vermez."
+    ) 
+# ==========================================================
+# FIR QUANT RESEARCH V2
+# PARÇA 3/3 — DERİN ANALİZ VE SON EKRAN
+# ==========================================================
+
+# -------------------- MUM VERİSİNİ OKU --------------------
+
+def parse_research_candles(data):
+
     if not isinstance(data, list) or not data:
         return pd.DataFrame()
 
@@ -271,7 +1457,7 @@ def parse_candles(data):
 
     if not set(required).issubset(df.columns):
         raise ValueError(
-            "Mum verisi eksik alan içeriyor."
+            "Mum yanıtında gerekli OHLCV alanları eksik."
         )
 
     for col in required:
@@ -348,303 +1534,21 @@ def parse_candles(data):
     return df.loc[valid]
 
 
-# -------------------- QUANT ENGINE ------------------------
+# -------------------- MUM VERİSİNİ ÇEK --------------------
 
-def robust_z(series, window=30):
-    median = series.rolling(
-        window,
-        min_periods=10
-    ).median()
-
-    mad = series.rolling(
-        window,
-        min_periods=10
-    ).apply(
-        lambda x: np.median(
-            np.abs(x - np.median(x))
-        ),
-        raw=True
-    )
-
-    return (
-        0.6745 * (series - median)
-        / mad.replace(0, np.nan)
-    )
-
-
-def research_engine(df):
-    if df is None or len(df) < 30:
-        return pd.DataFrame()
-
-    x = df.copy()
-
-    # Logarithmic returns
-    x["Log Getiri"] = np.log(
-        x["Kapanış"]
-        / x["Kapanış"].shift(1)
-    )
-
-    # Realized volatility
-    x["Volatilite 20"] = (
-        x["Log Getiri"].rolling(20).std()
-        * np.sqrt(20)
-    )
-
-    # Volume anomaly
-    x["Hacim Robust Z"] = robust_z(
-        x["Hacim"],
-        30
-    )
-
-    # Candle position
-    candle_range = (
-        x["Yüksek"] - x["Düşük"]
-    )
-
-    x["Kapanış Konumu"] = np.where(
-        candle_range > 0,
-        (
-            2 * x["Kapanış"]
-            - x["Yüksek"]
-            - x["Düşük"]
-        ) / candle_range,
-        np.nan
-    )
-
-    # Approximate VWAP
-    typical = (
-        x["Yüksek"]
-        + x["Düşük"]
-        + x["Kapanış"]
-    ) / 3
-
-    volume_sum = x["Hacim"].rolling(20).sum()
-
-    x["Yaklaşık VWAP"] = (
-        (typical * x["Hacim"]).rolling(20).sum()
-        / volume_sum.replace(0, np.nan)
-    )
-
-    x["VWAP Fark %"] = (
-        x["Kapanış"]
-        / x["Yaklaşık VWAP"] - 1
-    ) * 100
-
-    # Momentum
-    x["Momentum 5"] = (
-        x["Kapanış"]
-        / x["Kapanış"].shift(5) - 1
-    ) * 100
-
-    x["Momentum 20"] = (
-        x["Kapanış"]
-        / x["Kapanış"].shift(20) - 1
-    ) * 100
-
-    # Average true range
-    previous = x["Kapanış"].shift(1)
-
-    tr = pd.concat([
-        x["Yüksek"] - x["Düşük"],
-        (x["Yüksek"] - previous).abs(),
-        (x["Düşük"] - previous).abs()
-    ], axis=1).max(axis=1)
-
-    x["ATR 14"] = tr.rolling(14).mean()
-
-    # Return autocorrelation
-    x["Getiri Otokorelasyon"] = (
-        x["Log Getiri"].rolling(30).corr(
-            x["Log Getiri"].shift(1)
-        )
-    )
-
-    return x
-
-
-# -------------------- VOLUME PROFILE ----------------------
-
-def volume_profile(df, bins=40):
-    if df is None or len(df) < 10:
-        return None
-
-    low = float(df["Düşük"].min())
-    high = float(df["Yüksek"].max())
-
-    if high <= low:
-        return None
-
-    edges = np.linspace(
-        low,
-        high,
-        bins + 1
-    )
-
-    volumes = np.zeros(bins)
-
-    for h, l, v in zip(
-        df["Yüksek"],
-        df["Düşük"],
-        df["Hacim"]
-    ):
-        overlap = np.clip(
-            np.minimum(h, edges[1:])
-            - np.maximum(l, edges[:-1]),
-            0,
-            None
-        )
-
-        total = overlap.sum()
-
-        if total > 0:
-            volumes += v * overlap / total
-
-    centers = (
-        edges[:-1] + edges[1:]
-    ) / 2
-
-    idx = int(np.argmax(volumes))
-
-    return pd.DataFrame({
-        "Fiyat": centers,
-        "Dağıtılmış hacim": volumes,
-        "POC": [centers[idx]] * bins
-    }) # -------------------- BVC ESTIMATE ------------------------
-
-def normal_cdf(values):
-    erf = np.vectorize(math.erf)
-
-    return 0.5 * (
-        1 + erf(values / math.sqrt(2))
-    )
-
-
-def bvc_estimate(df):
-    if df is None or len(df) < 10:
-        return None
-
-    change = df["Kapanış"].diff()
-
-    dates = pd.Series(
-        df.index.date,
-        index=df.index
-    )
-
-    change.loc[
-        dates != dates.shift()
-    ] = 0
-
-    sigma = change.std()
-
-    if not np.isfinite(sigma) or sigma == 0:
-        return None
-
-    z = (
-        change / sigma
-    ).fillna(0)
-
-    buy = (
-        df["Hacim"].to_numpy()
-        * normal_cdf(z.to_numpy())
-    )
-
-    out = pd.DataFrame(
-        index=df.index
-    )
-
-    out["Tahmini Alış"] = buy
-
-    out["Tahmini Satış"] = (
-        df["Hacim"].to_numpy() - buy
-    )
-
-    out["Tahmini Delta"] = (
-        out["Tahmini Alış"]
-        - out["Tahmini Satış"]
-    )
-
-    out["Tahmini CVD"] = (
-        out["Tahmini Delta"].cumsum()
-    )
-
-    return out
-
-
-# -------------------- DATA QUALITY ------------------------
-
-def quality_report(df):
-    if df is None or df.empty:
-        return None
-
-    latest = df.index[-1]
-    now = datetime.now(TZ)
-
-    age = (
-        now - latest.to_pydatetime()
-    ).total_seconds() / 60
-
-    diffs = df.index.to_series().diff()
-
-    same_day = pd.Series(
-        df.index.date,
-        index=df.index
-    ).eq(
-        pd.Series(
-            df.index.date,
-            index=df.index
-        ).shift()
-    )
-
-    gaps = (
-        (diffs > pd.Timedelta(minutes=1))
-        & same_day
-    )
-
-    return {
-        "mum": len(df),
-        "age": age,
-        "gaps": int(gaps.sum()),
-        "future": age < -1,
-        "latest": latest
-    }
-
-
-# -------------------- API FETCH ---------------------------
-
-def fetch_market(
+def fetch_research_candles(
     base,
     token,
     symbol,
-    count,
-    interval
+    interval,
+    count
 ):
-    region = "TR"
 
-    quote = api_get(
-        base,
-        "/stock/quote",
-        {
-            "region": region,
-            "code": symbol
-        },
-        token
-    )
-
-    depth = api_get(
-        base,
-        "/stock/depth",
-        {
-            "region": region,
-            "code": symbol
-        },
-        token
-    )
-
-    klines = api_get(
+    data = api_get(
         base,
         "/stock/kline",
         {
-            "region": region,
+            "region": REGION,
             "code": symbol,
             "kType": str(interval),
             "limit": str(count)
@@ -652,93 +1556,279 @@ def fetch_market(
         token
     )
 
-    if not isinstance(quote, dict):
+    candles = parse_research_candles(
+        data
+    )
+
+    if candles.empty:
         raise ValueError(
-            "Fiyat verisi nesne biçiminde değil."
+            "API geçerli mum verisi döndürmedi."
         )
 
-    bids, asks = parse_depth(depth)
+    return candles
 
-    candles = parse_candles(klines)
 
-    price = quote.get(
-        "ld",
-        quote.get("p")
+# -------------------- VERİ KALİTESİ -----------------------
+
+def candle_quality_report(
+    df,
+    interval_minutes
+):
+
+    if df is None or df.empty:
+        return None
+
+    latest = df.index[-1]
+
+    now = datetime.now(TZ)
+
+    age_minutes = (
+        now - latest.to_pydatetime()
+    ).total_seconds() / 60
+
+    differences = (
+        df.index.to_series().diff()
     )
+
+    same_day = (
+        pd.Series(
+            df.index.date,
+            index=df.index
+        )
+        .eq(
+            pd.Series(
+                df.index.date,
+                index=df.index
+            ).shift()
+        )
+    )
+
+    gaps = (
+        (differences > pd.Timedelta(
+            minutes=interval_minutes * 1.5
+        ))
+        & same_day
+    )
+
+    future_count = int(
+        (df.index > now).sum()
+    )
+
+    duplicate_count = int(
+        df.index.duplicated().sum()
+    )
+
+    return {
+        "mum_sayisi": len(df),
+        "son_mum": latest,
+        "son_mum_yasi_dakika": age_minutes,
+        "zaman_boslugu": int(gaps.sum()),
+        "gelecek_zaman_kaydi": future_count,
+        "tekrar_zaman_kaydi": duplicate_count,
+        "eksik_hacim": int(
+            df["Hacim"].isna().sum()
+        )
+    }
+
+
+# -------------------- İLERİ ARAŞTIRMA ---------------------
+
+def advanced_research(df):
+
+    if df is None or len(df) < 40:
+        return pd.DataFrame()
+
+    x = calculate_research_metrics(
+        df
+    )
+
+    # Getiri dağılımı
+    x["Getiri Kare"] = (
+        x["Log Getiri"].pow(2)
+    )
+
+    x["Getiri Mutlak"] = (
+        x["Log Getiri"].abs()
+    )
+
+    # Gerçekleşen varyans
+    x["Gerçekleşen Varyans"] = (
+        x["Getiri Kare"]
+        .rolling(20)
+        .sum()
+    )
+
+    # Gerçekleşen volatilite
+    x["Gerçekleşen Volatilite"] = (
+        np.sqrt(
+            x["Gerçekleşen Varyans"]
+        )
+    )
+
+    # Getiri çarpıklığı
+    x["Getiri Çarpıklığı"] = (
+        x["Log Getiri"]
+        .rolling(30)
+        .skew()
+    )
+
+    # Getiri basıklığı
+    x["Getiri Basıklığı"] = (
+        x["Log Getiri"]
+        .rolling(30)
+        .kurt()
+    )
+
+    # Fiyat aralığı
+    x["Mum Aralığı %"] = (
+        (
+            x["Yüksek"] - x["Düşük"]
+        )
+        / x["Kapanış"]
+    ) * 100
+
+    # Hacim değişimi
+    x["Hacim Değişimi %"] = (
+        x["Hacim"]
+        .pct_change()
+        .replace(
+            [np.inf, -np.inf],
+            np.nan
+        ) * 100
+    )
+
+    # Fiyat ve hacim korelasyonu
+    x["Fiyat Hacim Korelasyonu"] = (
+        x["Log Getiri"]
+        .rolling(30)
+        .corr(
+            np.log1p(x["Hacim"])
+        )
+    )
+
+    # Mutlak getirilerin otokorelasyonu
+    x["Mutlak Getiri Otokorelasyonu"] = (
+        x["Getiri Mutlak"]
+        .rolling(30)
+        .corr(
+            x["Getiri Mutlak"].shift(1)
+        )
+    )
+
+    return x
+
+
+# -------------------- ARAŞTIRMA KAYDI ---------------------
+
+def safe_number(value):
 
     try:
-        price = float(price)
+
+        number = float(value)
+
+        if np.isfinite(number):
+            return number
+
+        return None
+
     except (TypeError, ValueError):
-        price = None
+        return None
 
-    if price is not None and (
-        not np.isfinite(price)
-        or price <= 0
-    ):
-        price = None
 
-    return (
-        quote,
-        (bids, asks),
-        candles,
-        price
+def save_research_result(
+    scan_id,
+    symbol,
+    features,
+    quality
+):
+
+    if features is None or features.empty:
+        return
+
+    last = features.iloc[-1]
+
+    values = (
+        scan_id,
+        symbol,
+        datetime.now(TZ).isoformat(),
+        safe_number(
+            last.get("Getiri Entropisi")
+        ),
+        safe_number(
+            last.get("Hacim Robust Z")
+        ),
+        safe_number(
+            last.get("Parkinson Vol")
+        ),
+        safe_number(
+            last.get("Garman Klass Vol")
+        ),
+        safe_number(
+            last.get("Getiri Otokorelasyon")
+        ),
+        safe_number(
+            quality.get("mum_sayisi")
+        )
     )
+
+    with db_connect() as con:
+
+        con.execute("""
+            INSERT INTO research_snapshots
+            (
+                scan_id,
+                symbol,
+                metric_time,
+                entropy,
+                robust_volume_z,
+                parkinson_vol,
+                garman_klass_vol,
+                return_autocorr,
+                data_quality
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, values)
+
+
+def load_research_history(symbol):
+
+    with db_connect() as con:
+
+        return pd.read_sql_query(
+            """
+            SELECT *
+            FROM research_snapshots
+            WHERE symbol = ?
+            ORDER BY id DESC
+            LIMIT 500
+            """,
+            con,
+            params=(symbol,)
+        )
 
 
 # ==========================================================
-# USER INTERFACE
+# SON ARAŞTIRMA EKRANI
 # ==========================================================
 
-init_db()
+st.divider()
 
-st.title("📊 FIR SAT-SİSTEMİ")
+st.header("5. Derin matematiksel araştırma")
 
-st.caption(
-    "Quant Research Engine | iTick | BIST | "
-    "Gerçek piyasa verisi"
-)
+if not symbols:
 
-
-with st.sidebar:
-
-    st.header("Bağlantı")
-
-    api_mode = st.selectbox(
-        "iTick sunucusu",
-        list(API_BASES.keys())
+    st.warning(
+        "Araştırma için önce hisse evreni yüklenmeli."
     )
 
-    base = API_BASES[api_mode]
+else:
 
-    secret_token = st.secrets.get(
-        "ITICK_TOKEN",
-        ""
+    selected_symbol = st.selectbox(
+        "Araştırılacak hisse",
+        options=symbols
     )
 
-    token = st.text_input(
-        "iTick API anahtarı",
-        value=secret_token,
-        type="password"
-    ).strip()
-
-    symbol = st.text_input(
-        "BIST hisse kodu",
-        value="THYAO"
-    ).strip().upper().replace(".IS", "")
-
-    interval_name = st.selectbox(
-        "Mum periyodu",
-        [
-            "1 dakika",
-            "5 dakika",
-            "15 dakika",
-            "30 dakika",
-            "1 saat",
-            "Günlük"
-        ]
-    )
-
-    intervals = {
+    interval_options = {
         "1 dakika": 1,
         "5 dakika": 2,
         "15 dakika": 3,
@@ -747,578 +1837,233 @@ with st.sidebar:
         "Günlük": 8
     }
 
-    interval = intervals[interval_name]
-
-    count = st.select_slider(
-        "Mum sayısı",
-        options=[
-            60,
-            120,
-            180,
-            300,
-            500
-        ],
-        value=300
+    selected_interval_name = st.selectbox(
+        "Araştırma mum periyodu",
+        options=list(interval_options.keys()),
+        index=2
     )
 
-    bins = st.slider(
-        "Hacim profili kademe sayısı",
-        20,
-        80,
-        40
+    selected_interval = interval_options[
+        selected_interval_name
+    ]
+
+    candle_count = st.selectbox(
+        "İstenen mum sayısı",
+        [60, 120, 180, 300, 500],
+        index=3
     )
 
-    fetch_button = st.button(
-        "GERÇEK VERİYİ GETİR",
+    analyze_button = st.button(
+        "SEÇİLEN HİSSEYİ DERİN ANALİZ ET",
         type="primary",
         use_container_width=True
     )
 
-    st.caption(
-        "Her sorguda 3 REST isteği yapılır. "
-        "Otomatik istek ve arka plan simülasyonu yoktur."
-    )
+    if analyze_button:
+
+        try:
+
+            with st.spinner(
+                "Mum verisi alınıyor ve hesaplanıyor..."
+            ):
+
+                research_candles = fetch_research_candles(
+                    base,
+                    token,
+                    selected_symbol,
+                    selected_interval,
+                    candle_count
+                )
+
+                features = advanced_research(
+                    research_candles
+                )
+
+                quality = candle_quality_report(
+                    research_candles,
+                    {
+                        1: 1,
+                        2: 5,
+                        3: 15,
+                        4: 30,
+                        5: 60,
+                        8: 1440
+                    }[selected_interval]
+                )
+
+                if features.empty:
+                    raise ValueError(
+                        "Derin analiz için yeterli geçerli mum yok."
+                    )
+
+                latest_scan = st.session_state.get(
+                    "latest_scan_result",
+                    {}
+                )
+
+                scan_id = latest_scan.get(
+                    "scan_id"
+                )
+
+                save_research_result(
+                    scan_id,
+                    selected_symbol,
+                    features,
+                    quality
+                )
+
+                st.session_state[
+                    "research_symbol"
+                ] = selected_symbol
+
+                st.session_state[
+                    "research_candles"
+                ] = research_candles
+
+                st.session_state[
+                    "research_features"
+                ] = features
+
+                st.session_state[
+                    "research_quality"
+                ] = quality
+
+        except Exception as exc:
+
+            st.error(
+                f"Derin analiz başarısız: {exc}"
+            )
 
 
-if not token:
-    st.info("API anahtarını girin.")
-    st.stop()
+# -------------------- ANALİZ SONUÇLARI --------------------
 
-
-if not symbol:
-    st.warning("Hisse kodu boş olamaz.")
-    st.stop()
-
-
-if not fetch_button:
-
-    st.info(
-        "Gerçek piyasa verisini almak için "
-        "GERÇEK VERİYİ GETİR düğmesine basın."
-    )
-
-    history = load_history(symbol)
-
-    if not history.empty:
-
-        st.subheader(
-            "Önceden kaydedilmiş API kayıtları"
-        )
-
-        st.dataframe(
-            history.head(50),
-            hide_index=True,
-            use_container_width=True
-        )
-
-    st.stop()
-
-
-# -------------------- FETCH -------------------------------
-
-received_at = datetime.now(TZ)
-
-try:
-
-    with st.spinner(
-        "iTick verileri alınıyor..."
-    ):
-
-        quote, depth, candles, price = fetch_market(
-            base,
-            token,
-            symbol,
-            count,
-            interval
-        )
-
-except Exception as exc:
-
-    st.error(
-        f"VERİ ALINAMADI: {exc}"
-    )
-
-    st.stop()
-
-
-st.success(
-    f"API yanıtı alındı: {symbol} | "
-    f"{received_at:%d.%m.%Y %H:%M:%S}"
+features = st.session_state.get(
+    "research_features"
 )
 
-
-# -------------------- PRICE --------------------------------
-
-st.header("1. Fiyat verisi")
-
-q = st.columns(5)
-
-q[0].metric(
-    "Son fiyat",
-    f"{price:,.3f}"
-    if price is not None
-    else "—"
+research_candles = st.session_state.get(
+    "research_candles"
 )
 
-for col, key, label in [
-    (q[1], "o", "Açılış"),
-    (q[2], "h", "Günlük yüksek"),
-    (q[3], "l", "Günlük düşük"),
-    (q[4], "chp", "Değişim %")
-]:
-
-    value = quote.get(key)
-
-    col.metric(
-        label,
-        f"{float(value):,.3f}"
-        if value is not None
-        else "—"
-    )
-
-
-# -------------------- DEPTH -------------------------------
-
-st.divider()
-
-st.header("2. Emir defteri")
-
-bids, asks = depth
-
-dm = depth_metrics(
-    bids,
-    asks
+quality = st.session_state.get(
+    "research_quality"
 )
 
-if dm is None:
-
-    st.warning(
-        "Emir defteri iki taraflı ve geçerli veri içermiyor."
-    )
-
-else:
-
-    c = st.columns(6)
-
-    c[0].metric(
-        "En iyi alış",
-        f"{dm['bid']:,.3f}"
-    )
-
-    c[1].metric(
-        "En iyi satış",
-        f"{dm['ask']:,.3f}"
-    )
-
-    c[2].metric(
-        "Spread",
-        f"{dm['spread']:,.4f}"
-    )
-
-    c[3].metric(
-        "Orta fiyat",
-        f"{dm['mid']:,.3f}"
-    )
-
-    c[4].metric(
-        "Alış hacim payı",
-        f"{dm['bid_share']:.1%}"
-        if dm["bid_share"] is not None
-        else "—"
-    )
-
-    c[5].metric(
-        "Mikrofiyat farkı",
-        f"{dm['micro'] - dm['mid']:+.4f}"
-        if dm["micro"] is not None
-        else "—"
-    )
-
-    left, right = st.columns(2)
-
-    with left:
-
-        st.subheader("Alış kademeleri")
-
-        st.dataframe(
-            pd.DataFrame(bids),
-            hide_index=True,
-            use_container_width=True
-        )
-
-    with right:
-
-        st.subheader("Satış kademeleri")
-
-        st.dataframe(
-            pd.DataFrame(asks),
-            hide_index=True,
-            use_container_width=True
-        )
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Bar(
-        x=[
-            x["Hacim"]
-            for x in bids
-        ],
-        y=[
-            x["Fiyat"]
-            for x in bids
-        ],
-        orientation="h",
-        name="Alış"
-    ))
-
-    fig.add_trace(go.Bar(
-        x=[
-            x["Hacim"]
-            for x in asks
-        ],
-        y=[
-            x["Fiyat"]
-            for x in asks
-        ],
-        orientation="h",
-        name="Satış"
-    ))
-
-    fig.update_layout(
-        title="Emir defteri derinliği",
-        barmode="group",
-        height=420
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-
-# -------------------- CANDLES -----------------------------
-
-st.divider()
-
-st.header("3. Mum verisi")
-
-if candles.empty:
-
-    st.warning(
-        "API mum verisi boş."
-    )
-
-    st.stop()
-
-
-quality = quality_report(candles)
-
-c = st.columns(4)
-
-c[0].metric(
-    "Mum sayısı",
-    quality["mum"]
+research_symbol = st.session_state.get(
+    "research_symbol"
 )
 
-c[1].metric(
-    "Son mum yaşı",
-    f'{quality["age"]:.1f} dakika'
-)
+if features is not None and not features.empty:
 
-c[2].metric(
-    "Zaman boşluğu",
-    quality["gaps"]
-)
-
-c[3].metric(
-    "Gelecek zaman kaydı",
-    "VAR"
-    if quality["future"]
-    else "YOK"
-)
-
-
-if quality["future"]:
-
-    st.error(
-        "Mum zaman damgası sistem saatinin ilerisinde."
+    st.subheader(
+        f"{research_symbol} — Araştırma sonuçları"
     )
-
-
-st.caption(
-    "Son mumun yaşı, API zaman damgası ile panel saati "
-    "arasındaki farktır. Borsa kapalıyken eski mum görülmesi normaldir."
-)
-
-
-fig = go.Figure(data=[
-    go.Candlestick(
-        x=candles.index,
-        open=candles["Açılış"],
-        high=candles["Yüksek"],
-        low=candles["Düşük"],
-        close=candles["Kapanış"],
-        name="OHLC"
-    )
-])
-
-fig.update_layout(
-    title="Fiyat hareketi",
-    height=480,
-    xaxis_rangeslider_visible=False
-)
-
-st.plotly_chart(
-    fig,
-    use_container_width=True
-)
-
-
-# -------------------- QUANT --------------------------------
-
-st.divider()
-
-st.header("4. Matematiksel araştırma motoru")
-
-features = research_engine(candles)
-
-if features.empty:
-
-    st.warning(
-        "Matematiksel analiz için yeterli mum yok."
-    )
-
-else:
 
     last = features.iloc[-1]
 
-    c = st.columns(4)
+    # Temel ölçümler
 
-    for col, label, value, fmt in [
+    metric_columns = st.columns(4)
+
+    metrics = [
         (
-            c[0],
-            "20 mum volatilite",
-            last["Volatilite 20"],
-            "percent"
+            "Entropi",
+            last.get("Getiri Entropisi")
         ),
         (
-            c[1],
             "Hacim Robust Z",
-            last["Hacim Robust Z"],
-            "number"
+            last.get("Hacim Robust Z")
         ),
         (
-            c[2],
-            "Kapanış konumu",
-            last["Kapanış Konumu"],
-            "number"
+            "Parkinson Volatilite",
+            last.get("Parkinson Vol")
         ),
         (
-            c[3],
-            "VWAP farkı",
-            last["VWAP Fark %"],
-            "percent"
+            "Garman-Klass Volatilite",
+            last.get("Garman Klass Vol")
         )
-    ]:
+    ]
+
+    for col, (label, value) in zip(
+        metric_columns,
+        metrics
+    ):
 
         if pd.isna(value):
-            shown = "—"
-
-        elif fmt == "percent":
-            shown = f"{value:.3f}%"
-
+            display_value = "—"
         else:
-            shown = f"{value:.3f}"
+            display_value = f"{value:.6f}"
 
         col.metric(
             label,
-            shown
-    ) # ==========================================================
-# 5. MOMENTUM VE VOLATİLİTE GRAFİKLERİ
-# ==========================================================
-
-    st.subheader("Momentum ve volatilite")
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Scatter(
-        x=features.index,
-        y=features["Momentum 5"],
-        name="Momentum 5",
-        mode="lines"
-    ))
-
-    fig.add_trace(go.Scatter(
-        x=features.index,
-        y=features["Momentum 20"],
-        name="Momentum 20",
-        mode="lines"
-    ))
-
-    fig.update_layout(
-        title="Momentum değişimi",
-        height=400,
-        hovermode="x unified"
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Scatter(
-        x=features.index,
-        y=features["Volatilite 20"],
-        name="Volatilite 20",
-        mode="lines"
-    ))
-
-    fig.update_layout(
-        title="Gerçekleşen volatilite",
-        height=350,
-        hovermode="x unified"
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-    st.subheader("Matematiksel göstergeler")
-
-    st.dataframe(
-        features.tail(50).sort_index(
-            ascending=False
-        ),
-        use_container_width=True
-    )
-
-
-# ==========================================================
-# 6. HACİM PROFİLİ
-# ==========================================================
-
-st.divider()
-
-st.header("5. Hacim profili")
-
-profile = volume_profile(
-    candles,
-    bins=bins
-)
-
-if profile is None:
-
-    st.warning(
-        "Hacim profili hesaplanamadı."
-    )
-
-else:
-
-    poc = float(
-        profile.loc[
-            profile["Dağıtılmış hacim"].idxmax(),
-            "Fiyat"
-        ]
-    )
-
-    st.metric(
-        "POC fiyat seviyesi",
-        f"{poc:,.3f}"
-    )
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Bar(
-        x=profile["Dağıtılmış hacim"],
-        y=profile["Fiyat"],
-        orientation="h",
-        name="Dağıtılmış hacim"
-    ))
-
-    fig.add_vline(
-        x=0,
-        line_width=1
-    )
-
-    fig.update_layout(
-        title="Yaklaşık hacim profili",
-        height=500,
-        yaxis_title="Fiyat",
-        xaxis_title="Dağıtılmış hacim"
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
+            display_value
+        )
 
     st.caption(
-        "POC burada mumların fiyat aralıklarına oransal "
-        "dağıtılmış hacimden hesaplanır. İşlem bazlı gerçek POC değildir."
+        "Bu ölçümler geçmiş mum verilerinden hesaplanır. "
+        "Gelecekteki fiyat hareketini veya yatırım sonucunu garanti etmez."
     )
 
-    st.dataframe(
-        profile.sort_values(
-            "Fiyat",
-            ascending=False
+    # İkinci ölçüm grubu
+
+    metric_columns = st.columns(4)
+
+    metrics = [
+        (
+            "Gerçekleşen volatilite",
+            last.get("Gerçekleşen Volatilite")
         ),
-        hide_index=True,
-        use_container_width=True
-    )
+        (
+            "Getiri çarpıklığı",
+            last.get("Getiri Çarpıklığı")
+        ),
+        (
+            "Getiri basıklığı",
+            last.get("Getiri Basıklığı")
+        ),
+        (
+            "Fiyat-hacim korelasyonu",
+            last.get("Fiyat Hacim Korelasyonu")
+        )
+    ]
 
+    for col, (label, value) in zip(
+        metric_columns,
+        metrics
+    ):
 
-# ==========================================================
-# 7. BVC TAHMİNİ
-# ==========================================================
+        if pd.isna(value):
+            display_value = "—"
+        else:
+            display_value = f"{value:.6f}"
 
-st.divider()
+        col.metric(
+            label,
+            display_value
+        )
 
-st.header("6. BVC hacim tahmini")
+    # Mum grafiği
 
-bvc = bvc_estimate(candles)
-
-if bvc is None:
-
-    st.warning(
-        "BVC hesaplaması için yeterli veri bulunmuyor."
-    )
-
-else:
-
-    last_bvc = bvc.iloc[-1]
-
-    c = st.columns(3)
-
-    c[0].metric(
-        "Tahmini alış hacmi",
-        f"{last_bvc['Tahmini Alış']:,.2f}"
-    )
-
-    c[1].metric(
-        "Tahmini satış hacmi",
-        f"{last_bvc['Tahmini Satış']:,.2f}"
-    )
-
-    c[2].metric(
-        "Tahmini delta",
-        f"{last_bvc['Tahmini Delta']:+,.2f}"
+    st.subheader(
+        "OHLC fiyat grafiği"
     )
 
     fig = go.Figure()
 
-    fig.add_trace(go.Scatter(
-        x=bvc.index,
-        y=bvc["Tahmini CVD"],
-        mode="lines",
-        name="Tahmini CVD"
-    ))
+    fig.add_trace(
+        go.Candlestick(
+            x=research_candles.index,
+            open=research_candles["Açılış"],
+            high=research_candles["Yüksek"],
+            low=research_candles["Düşük"],
+            close=research_candles["Kapanış"],
+            name="OHLC"
+        )
+    )
 
     fig.update_layout(
-        title="BVC tahmini kümülatif delta",
-        height=400,
+        height=480,
+        xaxis_rangeslider_visible=False,
         hovermode="x unified"
     )
 
@@ -1327,179 +2072,220 @@ else:
         use_container_width=True
     )
 
-    st.dataframe(
-        bvc.tail(50).sort_index(
-            ascending=False
-        ),
+    # Entropi grafiği
+
+    st.subheader(
+        "Getiri entropisi"
+    )
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Scatter(
+            x=features.index,
+            y=features["Getiri Entropisi"],
+            name="Entropi",
+            mode="lines"
+        )
+    )
+
+    fig.update_layout(
+        height=330,
+        hovermode="x unified"
+    )
+
+    st.plotly_chart(
+        fig,
         use_container_width=True
     )
 
-    st.warning(
-        "BVC alış/satış değerleri gerçek emir veya işlem tarafı "
-        "verisi değildir. Mum fiyat değişiminden türetilmiş istatistiksel "
-        "tahminlerdir. Gerçek alıcı-satıcı hacmi olarak yorumlanamaz."
+    # Volatilite karşılaştırması
+
+    st.subheader(
+        "Volatilite yöntemlerinin karşılaştırılması"
     )
 
+    fig = go.Figure()
 
-# ==========================================================
-# 8. EMİR DEFTERİ ÖLÇÜMLERİ
-# ==========================================================
+    for column in [
+        "Parkinson Vol",
+        "Garman Klass Vol",
+        "Gerçekleşen Volatilite"
+    ]:
 
-st.divider()
+        fig.add_trace(
+            go.Scatter(
+                x=features.index,
+                y=features[column],
+                name=column,
+                mode="lines"
+            )
+        )
 
-st.header("7. Emir defteri ölçümleri")
-
-if dm is None:
-
-    st.info(
-        "Geçerli iki taraflı emir defteri bulunmadığı için "
-        "ölçümler hesaplanamadı."
+    fig.update_layout(
+        height=380,
+        hovermode="x unified"
     )
 
-else:
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
 
-    order_metrics = pd.DataFrame([
+    # Hacim anomali grafiği
+
+    st.subheader(
+        "Hacim istatistikleri"
+    )
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Scatter(
+            x=features.index,
+            y=features["Hacim Robust Z"],
+            name="Robust Z",
+            mode="lines"
+        )
+    )
+
+    fig.update_layout(
+        height=330,
+        hovermode="x unified"
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    # Veri kalite raporu
+
+    st.subheader(
+        "Mum verisi kalite raporu"
+    )
+
+    quality_df = pd.DataFrame([
         {
-            "Gösterge": "Alış hacmi",
-            "Değer": dm["bid_volume"]
-        },
-        {
-            "Gösterge": "Satış hacmi",
-            "Değer": dm["ask_volume"]
-        },
-        {
-            "Gösterge": "Hacim dengesizliği",
-            "Değer": dm["imbalance"]
-        },
-        {
-            "Gösterge": "Alış hacim payı",
-            "Değer": dm["bid_share"]
-        },
-        {
-            "Gösterge": "Spread",
-            "Değer": dm["spread"]
-        },
-        {
-            "Gösterge": "Orta fiyat",
-            "Değer": dm["mid"]
-        },
-        {
-            "Gösterge": "Mikrofiyat",
-            "Değer": dm["micro"]
+            "Kontrol": key,
+            "Sonuç": value
         }
+        for key, value in quality.items()
     ])
 
     st.dataframe(
-        order_metrics,
+        quality_df,
         hide_index=True,
         use_container_width=True
     )
 
-    st.caption(
-        "Emir defteri ölçümleri yalnızca API'nin döndürdüğü "
-        "kademeleri kapsar. Bütün piyasanın toplam emirlerini temsil ettiği "
-        "varsayılmamalıdır."
+    # Ham hesaplama tablosu
+
+    st.subheader(
+        "Hesaplanan tüm araştırma değişkenleri"
+    )
+
+    st.dataframe(
+        features.tail(100).sort_index(
+            ascending=False
+        ),
+        use_container_width=True
+    )
+
+    # CSV dışa aktarma
+
+    csv_data = features.to_csv().encode(
+        "utf-8-sig"
+    )
+
+    st.download_button(
+        "Araştırma sonuçlarını CSV olarak dışa aktar",
+        data=csv_data,
+        file_name=f"{research_symbol}_research.csv",
+        mime="text/csv",
+        use_container_width=True
     )
 
 
-# ==========================================================
-# 9. VERİTABANINA KAYIT
-# ==========================================================
+# -------------------- ARAŞTIRMA GEÇMİŞİ -------------------
 
 st.divider()
 
-st.header("8. Araştırma kayıtları")
+st.header("6. Hisse araştırma geçmişi")
 
-try:
-
-    save_snapshot(
-        symbol,
-        price,
-        depth,
-        candles
-    )
-
-    st.success(
-        "Bu sorgunun API verileri yerel SQLite veritabanına kaydedildi."
-    )
-
-except Exception as exc:
-
-    st.error(
-        f"Veritabanı kayıt hatası: {exc}"
-    )
-
-
-history = load_history(
-    symbol,
-    limit=1000
+history_symbol = st.selectbox(
+    "Geçmişi görüntülenecek hisse",
+    options=symbols,
+    key="history_symbol"
 )
 
-if history.empty:
+research_history = load_research_history(
+    history_symbol
+)
+
+if research_history.empty:
 
     st.info(
-        "Henüz kayıt bulunmuyor."
+        "Bu hisse için kayıtlı derin araştırma bulunmuyor."
     )
 
 else:
 
-    st.subheader(
-        f"{symbol} geçmiş kayıtları"
-    )
-
     st.dataframe(
-        history,
+        research_history,
         hide_index=True,
         use_container_width=True
     )
 
 
-# ==========================================================
-# 10. VERİ KAYNAĞI VE ŞEFFAFLIK
-# ==========================================================
+# -------------------- SON SİSTEM DURUMU -------------------
 
 st.divider()
 
-st.header("9. Veri kaynağı ve sistem durumu")
+st.header("7. Sistem ve veri şeffaflığı")
 
 st.write(
-    f"**Veri sağlayıcı:** iTick"
+    "**Veri sağlayıcı:** iTick"
 )
 
 st.write(
-    f"**Bölge parametresi:** TR"
+    "**Piyasa bölgesi:** TR"
 )
 
 st.write(
-    f"**Hisse kodu:** {symbol}"
+    "**Hisse evreni:** Yüklenen CSV"
 )
 
 st.write(
-    f"**Mum periyodu:** {interval_name}"
+    "**Endeks dönemi:** "
+    + BIST_INDEX_PERIOD
 )
 
 st.write(
-    f"**İstenen mum sayısı:** {count}"
+    "**Tarama yöntemi:** REST API"
 )
 
 st.write(
-    f"**API sorgu zamanı:** "
-    f"{received_at:%d.%m.%Y %H:%M:%S}"
+    "**Derin analiz:** Seçilen hissenin OHLCV verisi"
 )
 
 st.write(
-    f"**Son mum zamanı:** "
-    f"{quality['latest']}"
+    "**Veri saklama:** Yerel SQLite"
+)
+
+st.warning(
+    "Bu panel yatırım tavsiyesi veya alım-satım sinyali üretmez. "
+    "Katılım endeksi üyeliği de tek başına her yatırımcı için "
+    "kişisel uygunluk kararı anlamına gelmez."
 )
 
 st.caption(
-    "Bu panel veri görüntüleme ve matematiksel araştırma "
-    "amacıyla hazırlanmıştır. API yanıtının alınması, verinin "
-    "gerçek zamanlı veya borsa tarafından gecikmesiz sağlandığını "
-    "tek başına kanıtlamaz."
+    "API yanıtı alınması, verinin gecikmesiz veya eksiksiz olduğunu "
+    "kanıtlamaz. Veri zamanı, abonelik kapsamı, eksik kayıtlar ve "
+    "hesaplama varsayımları ayrı ayrı incelenmelidir."
 )
 
-st.caption(
-    "Panel otomatik işlem gerçekleştirmez ve otomatik alım-satım "
-    "emri göndermez."
-    )
+st.success(
+    "FIR Quant Research V2 araştırma ekranı tamamlandı."
+        )
+    
