@@ -1,6 +1,1 @@
-streamlit
-pandas
-numpy
-plotly
-requests
-websocket-client
+/storage/emulated/0/Download/firsat_sistemi_github_ready (1)/requirements.txt
