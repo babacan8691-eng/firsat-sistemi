@@ -1,198 +1,193 @@
-import os
 import json
+import re
 import time
 import threading
-from collections import deque, defaultdict
+from collections import deque
+from datetime import datetime, timezone
 
-import streamlit as st
 import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
+import streamlit as st
 import websocket
 
 
-# ==========================================
-# 1. AYARLAR
-# ==========================================
-
 st.set_page_config(
-    page_title="NASDAQ REAL-TIME ANALYTICS",
+    page_title="NASDAQ Mikro Piyasa Analizi",
     page_icon="📊",
     layout="wide"
 )
 
-SYMBOLS = [
-    "AAPL", "MSFT", "NVDA", "AMZN", "META",
-    "GOOGL", "AVGO", "TSLA", "COST", "NFLX"
-]
-
-WS_URL = "wss://stream.data.alpaca.markets/v2/iex"
-
-MAX_RECORDS = 5000
-WINDOW = 100
-
-API_KEY = (
-    st.secrets.get("ALPACA_API_KEY", "")
-    if hasattr(st, "secrets")
-    else ""
-) or os.getenv("ALPACA_API_KEY", "")
-
-API_SECRET = (
-    st.secrets.get("ALPACA_API_SECRET", "")
-    if hasattr(st, "secrets")
-    else ""
-) or os.getenv("ALPACA_API_SECRET", "")
+st.title("NASDAQ | Gerçek Zamanlı Veri Analiz Motoru")
+st.caption("Alpaca IEX · WebSocket · Matematiksel Mikro Piyasa Ölçümleri")
 
 
-# ==========================================
-# 2. GERÇEK VERİ MOTORU
-# ==========================================
+# --------------------------------------------------
+# 1. VERİ AKIŞI
+# --------------------------------------------------
 
-class MarketEngine:
+class MarketStream:
 
-    def __init__(self, symbols):
-
+    def __init__(self, api_key, api_secret, symbols):
+        self.api_key = api_key
+        self.api_secret = api_secret
         self.symbols = symbols
+
         self.lock = threading.RLock()
-
-        self.trades = defaultdict(
-            lambda: deque(maxlen=MAX_RECORDS)
-        )
-
-        self.quotes = defaultdict(
-            lambda: deque(maxlen=MAX_RECORDS)
-        )
-
-        self.status = "BAĞLANTI BEKLİYOR"
-        self.last_message = None
-        self.error = None
+        self.stop_event = threading.Event()
         self.ws = None
         self.thread = None
-        self.running = False
 
-        self.message_count = 0
+        self.status = "Başlatılmadı"
+        self.error = ""
+        self.event_count = 0
+
+        self.data = {
+            symbol: {
+                "trade_price": None,
+                "trade_size": None,
+                "trade_time": None,
+                "quote_bid": None,
+                "quote_ask": None,
+                "bid_size": None,
+                "ask_size": None,
+                "quote_time": None,
+                "received_at": None,
+                "trades": deque()
+            }
+            for symbol in symbols
+        }
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+
+        self.stop_event.clear()
+        self.thread = threading.Thread(
+            target=self.run,
+            daemon=True
+        )
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+
+        with self.lock:
+            self.status = "Durduruldu"
 
     def on_open(self, ws):
+        with self.lock:
+            self.status = "Kimlik doğrulaması yapılıyor"
 
         ws.send(json.dumps({
             "action": "auth",
-            "key": API_KEY,
-            "secret": API_SECRET
+            "key": self.api_key,
+            "secret": self.api_secret
         }))
 
     def on_message(self, ws, message):
 
         try:
-            data = json.loads(message)
+            messages = json.loads(message)
 
-            if isinstance(data, dict):
-                data = [data]
+            if isinstance(messages, dict):
+                messages = [messages]
 
-            with self.lock:
+            for item in messages:
 
-                for item in data:
+                msg_type = item.get("T")
 
-                    event = item.get("T")
+                if msg_type == "success":
 
-                    if event == "success":
+                    if item.get("msg") == "authenticated":
 
-                        msg = item.get("msg", "")
+                        ws.send(json.dumps({
+                            "action": "subscribe",
+                            "trades": self.symbols,
+                            "quotes": self.symbols
+                        }))
 
-                        if msg == "authenticated":
-                            self.status = "KİMLİK DOĞRULANDI"
+                        with self.lock:
+                            self.status = "Abonelik gönderildi"
 
-                        elif msg == "subscribed":
-                            self.status = "ABONELİK AKTİF"
+                    continue
 
-                    elif event == "error":
+                if msg_type == "subscription":
+                    with self.lock:
+                        self.status = "Veri aboneliği onaylandı"
+                    continue
 
-                        self.error = item.get("msg", "API HATASI")
-                        self.status = "HATA"
+                if msg_type == "error":
+                    with self.lock:
+                        self.error = str(item)
+                        self.status = "API hatası"
+                    continue
 
-                    elif event == "t":
+                symbol = item.get("S")
 
-                        symbol = item.get("S")
+                if symbol not in self.data:
+                    continue
 
-                        if symbol not in self.symbols:
-                            continue
+                now = time.time()
 
-                        record = {
-                            "timestamp": pd.to_datetime(
-                                item["t"], utc=True
-                            ),
-                            "price": float(item["p"]),
-                            "size": float(item["s"]),
-                            "exchange": item.get("x"),
-                            "conditions": item.get("c", [])
-                        }
+                with self.lock:
 
-                        self.trades[symbol].append(record)
+                    record = self.data[symbol]
+                    record["received_at"] = now
+                    self.event_count += 1
 
-                        self.message_count += 1
-                        self.last_message = time.time()
+                    if msg_type == "t":
 
-                    elif event == "q":
+                        price = float(item["p"])
+                        size = int(item["s"])
 
-                        symbol = item.get("S")
+                        record["trade_price"] = price
+                        record["trade_size"] = size
+                        record["trade_time"] = item.get("t")
 
-                        if symbol not in self.symbols:
-                            continue
+                        record["trades"].append(
+                            (now, price, size)
+                        )
 
-                        record = {
-                            "timestamp": pd.to_datetime(
-                                item["t"], utc=True
-                            ),
-                            "bid": float(item["bp"]),
-                            "ask": float(item["ap"]),
-                            "bid_size": float(item["bs"]),
-                            "ask_size": float(item["as"])
-                        }
+                    elif msg_type == "q":
 
-                        self.quotes[symbol].append(record)
-
-                        self.message_count += 1
-                        self.last_message = time.time()
+                        record["quote_bid"] = float(item["bp"])
+                        record["quote_ask"] = float(item["ap"])
+                        record["bid_size"] = int(item["bs"])
+                        record["ask_size"] = int(item["as"])
+                        record["quote_time"] = item.get("t")
 
         except Exception as exc:
-
             with self.lock:
                 self.error = str(exc)
 
     def on_error(self, ws, error):
-
         with self.lock:
             self.error = str(error)
-            self.status = "BAĞLANTI HATASI"
+            self.status = "Bağlantı hatası"
 
     def on_close(self, ws, code, message):
-
         with self.lock:
-            self.status = "BAĞLANTI KAPANDI"
+            if not self.stop_event.is_set():
+                self.status = "Bağlantı kapandı"
 
-    def connect(self):
+    def run(self):
 
-        if self.running:
-            return
+        url = "wss://stream.data.alpaca.markets/v2/iex"
+        retry_delay = 2
 
-        self.running = True
-
-        self.thread = threading.Thread(
-            target=self._run,
-            daemon=True
-        )
-
-        self.thread.start()
-
-    def _run(self):
-
-        while self.running:
+        while not self.stop_event.is_set():
 
             try:
-
-                self.status = "BAĞLANIYOR"
+                with self.lock:
+                    self.status = "Sunucuya bağlanılıyor"
 
                 self.ws = websocket.WebSocketApp(
-                    WS_URL,
+                    url,
                     on_open=self.on_open,
                     on_message=self.on_message,
                     on_error=self.on_error,
@@ -205,504 +200,319 @@ class MarketEngine:
                 )
 
             except Exception as exc:
+                with self.lock:
+                    self.error = str(exc)
+                    self.status = "Yeniden bağlantı bekleniyor"
 
-                self.error = str(exc)
+            if self.stop_event.is_set():
+                break
 
-            if self.running:
-                self.status = "YENİDEN BAĞLANIYOR"
-                time.sleep(5)
+            self.stop_event.wait(retry_delay)
+            retry_delay = min(retry_delay * 2, 30)
 
-    def subscribe(self):
+        with self.lock:
+            self.status = "Durduruldu"
 
-        if self.ws:
+    def snapshot(self):
 
-            self.ws.send(json.dumps({
-                "action": "subscribe",
-                "trades": self.symbols,
-                "quotes": self.symbols
-            }))
-
-    def stop(self):
-
-        self.running = False
-
-        if self.ws:
-            self.ws.close()
-
-    def snapshot(self, symbol):
+        now = time.time()
+        result = []
 
         with self.lock:
 
-            trades = list(self.trades[symbol])
-            quotes = list(self.quotes[symbol])
+            for symbol, record in self.data.items():
 
-            return trades, quotes
+                trades = record["trades"]
 
+                while trades and now - trades[0][0] > 60:
+                    trades.popleft()
 
-# ==========================================
-# 3. MATEMATİKSEL ANALİZ MOTORU
-# ==========================================
+                bid = record["quote_bid"]
+                ask = record["quote_ask"]
+                bid_size = record["bid_size"]
+                ask_size = record["ask_size"]
 
-def calculate_metrics(trades, quotes):
+                mid = None
+                spread = None
+                imbalance = None
 
-    result = {
-        "price": None,
-        "spread": None,
-        "quote_imbalance": None,
-        "trade_volume": 0,
-        "trade_count": 0,
-        "realized_volatility": None,
-        "price_impact": None,
-        "volume_surprise": None,
-        "price_efficiency": None,
-        "ofi": None
-    }
+                if bid is not None and ask is not None:
 
-    if not trades and not quotes:
+                    if bid > 0 and ask >= bid:
+
+                        mid = (bid + ask) / 2
+
+                        if mid > 0:
+                            spread = (
+                                (ask - bid) / mid
+                            ) * 10000
+
+                if (
+                    bid_size is not None
+                    and ask_size is not None
+                    and bid_size + ask_size > 0
+                ):
+
+                    imbalance = (
+                        (bid_size - ask_size)
+                        / (bid_size + ask_size)
+                    )
+
+                price_change = None
+
+                if len(trades) >= 2:
+
+                    first_price = trades[0][1]
+                    last_price = trades[-1][1]
+
+                    if first_price > 0:
+                        price_change = (
+                            (last_price - first_price)
+                            / first_price
+                        ) * 10000
+
+                result.append({
+
+                    "Sembol": symbol,
+                    "Son İşlem": record["trade_price"],
+                    "İşlem Adedi": record["trade_size"],
+                    "Bid": bid,
+                    "Ask": ask,
+                    "Spread (bps)": spread,
+                    "Kotasyon Dengesizliği": imbalance,
+                    "60sn İşlem Sayısı": len(trades),
+                    "60sn Hacim": sum(
+                        trade[2] for trade in trades
+                    ),
+                    "60sn Fiyat Değişimi (bps)": price_change,
+                    "Veri Yaşı (sn)": (
+                        round(now - record["received_at"], 2)
+                        if record["received_at"]
+                        else None
+                    ),
+                    "Son İşlem Zamanı": record["trade_time"]
+                })
+
         return result
 
-    trade_df = pd.DataFrame(trades)
-    quote_df = pd.DataFrame(quotes)
 
-    # Son işlem fiyatı
+# --------------------------------------------------
+# 2. API PANELİ
+# --------------------------------------------------
 
-    if not trade_df.empty:
+st.sidebar.header("API Bağlantısı")
 
-        result["price"] = trade_df.iloc[-1]["price"]
-
-        result["trade_volume"] = trade_df["size"].sum()
-
-        result["trade_count"] = len(trade_df)
-
-        prices = trade_df["price"].to_numpy()
-
-        if len(prices) > 1:
-
-            returns = np.diff(np.log(prices))
-
-            result["realized_volatility"] = (
-                np.sqrt(np.sum(returns ** 2))
-            )
-
-            result["price_impact"] = (
-                abs(prices[-1] - prices[0])
-                / max(trade_df["size"].sum(), 1)
-            )
-
-            total_range = abs(prices[-1] - prices[0])
-
-            total_path = np.sum(np.abs(np.diff(prices)))
-
-            result["price_efficiency"] = (
-                total_range / total_path
-                if total_path > 0 else 0
-            )
-
-        # Hacim beklenmedikliği:
-        # Son işlem pencerelerindeki hacim dağılımı.
-
-        if len(trade_df) >= 20:
-
-            volume_series = trade_df["size"].tail(100)
-
-            mean_volume = volume_series.mean()
-            std_volume = volume_series.std()
-
-            if std_volume > 0:
-
-                result["volume_surprise"] = (
-                    volume_series.iloc[-1] - mean_volume
-                ) / std_volume
-
-    # Kotasyon ve likidite analizi
-
-    if not quote_df.empty:
-
-        bid = quote_df.iloc[-1]["bid"]
-        ask = quote_df.iloc[-1]["ask"]
-
-        bid_size = quote_df.iloc[-1]["bid_size"]
-        ask_size = quote_df.iloc[-1]["ask_size"]
-
-        if ask >= bid:
-
-            mid = (bid + ask) / 2
-
-            result["spread"] = (
-                ask - bid
-            )
-
-            total_size = bid_size + ask_size
-
-            if total_size > 0:
-
-                result["quote_imbalance"] = (
-                    bid_size - ask_size
-                ) / total_size
-
-        # Order Flow Imbalance:
-        # Kotasyon büyüklüğü ve fiyat değişimlerinden türetilir.
-
-        if len(quote_df) >= 2:
-
-            previous = quote_df.iloc[-2]
-            current = quote_df.iloc[-1]
-
-            bid_change = 0
-            ask_change = 0
-
-            if current["bid"] > previous["bid"]:
-                bid_change = current["bid_size"]
-
-            elif current["bid"] < previous["bid"]:
-                bid_change = -previous["bid_size"]
-
-            else:
-                bid_change = (
-                    current["bid_size"] - previous["bid_size"]
-                )
-
-            if current["ask"] < previous["ask"]:
-                ask_change = current["ask_size"]
-
-            elif current["ask"] > previous["ask"]:
-                ask_change = -previous["ask_size"]
-
-            else:
-                ask_change = (
-                    current["ask_size"] - previous["ask_size"]
-                )
-
-            result["ofi"] = bid_change - ask_change
-
-    return result
-
-
-# ==========================================
-# 4. VERİ KALİTESİ
-# ==========================================
-
-def data_quality(trades, quotes):
-
-    now = pd.Timestamp.now(tz="UTC")
-
-    trade_age = None
-    quote_age = None
-
-    if trades:
-
-        trade_age = (
-            now - trades[-1]["timestamp"]
-        ).total_seconds()
-
-    if quotes:
-
-        quote_age = (
-            now - quotes[-1]["timestamp"]
-        ).total_seconds()
-
-    return {
-        "trade_age": trade_age,
-        "quote_age": quote_age,
-        "trade_available": len(trades) > 0,
-        "quote_available": len(quotes) > 0,
-        "trade_records": len(trades),
-        "quote_records": len(quotes)
-    }
-
-
-# ==========================================
-# 5. ARAYÜZ
-# ==========================================
-
-st.title("NASDAQ REAL-TIME ANALYTICS")
-
-st.caption(
-    "IEX gerçek zamanlı veri | "
-    "Olay bazlı matematiksel analiz | "
-    "Veri kalite kontrolü"
+api_key = st.sidebar.text_input(
+    "Alpaca API Key",
+    type="password",
+    placeholder="API Key gir"
 )
 
-if not API_KEY or not API_SECRET:
+api_secret = st.sidebar.text_input(
+    "Alpaca Secret Key",
+    type="password",
+    placeholder="Secret Key gir"
+)
 
-    st.error(
-        "Alpaca API anahtarı bulunamadı. "
-        "Streamlit Secrets veya ortam değişkenlerini kontrol edin."
-    )
+symbols_input = st.sidebar.text_input(
+    "NASDAQ / ABD Hisse Sembolleri",
+    value="AAPL,MSFT,NVDA,AMZN,GOOGL,TSLA,META,AMD,AVGO,COST"
+)
 
-    st.stop()
+symbols = list(dict.fromkeys(
+    s.strip().upper()
+    for s in symbols_input.split(",")
+    if s.strip()
+))
+
+valid_symbols = (
+    len(symbols) > 0
+    and len(symbols) <= 30
+    and all(re.fullmatch(r"[A-Z0-9.-]+", s) for s in symbols)
+)
+
+if not valid_symbols:
+    st.sidebar.error("Sembol listesi geçersiz. En fazla 30 sembol gir.")
+    
+if len(symbols) > 30:
+    st.sidebar.error("Ücretsiz plan sınırı 30 semboldür.")
 
 
-if "engine" not in st.session_state:
+# --------------------------------------------------
+# 3. BAĞLANTI KONTROLLERİ
+# --------------------------------------------------
 
-    st.session_state.engine = MarketEngine(SYMBOLS)
+if "market_stream" not in st.session_state:
+    st.session_state.market_stream = None
 
-engine = st.session_state.engine
+worker = st.session_state.market_stream
 
-
-# ==========================================
-# 6. BAĞLANTI KONTROLÜ
-# ==========================================
-
-col1, col2, col3 = st.columns(3)
+col1, col2 = st.sidebar.columns(2)
 
 with col1:
-
-    if st.button("CANLI VERİYİ BAŞLAT"):
-
-        engine.connect()
-
-with col2:
-
-    if st.button("DURDUR"):
-
-        engine.stop()
-
-with col3:
-
-    st.metric("GELEN MESAJ", engine.message_count)
-
-
-st.write("Bağlantı:", engine.status)
-
-if engine.error:
-
-    st.error(engine.error)
-
-
-# ==========================================
-# 7. SEMBOL ANALİZİ
-# ==========================================
-
-selected_symbol = st.selectbox(
-    "Analiz edilecek hisse",
-    SYMBOLS
-)
-
-trades, quotes = engine.snapshot(selected_symbol)
-
-metrics = calculate_metrics(trades, quotes)
-
-quality = data_quality(trades, quotes)
-
-
-st.divider()
-
-st.subheader(selected_symbol + " | CANLI ANALİZ")
-
-
-c1, c2, c3, c4 = st.columns(4)
-
-with c1:
-
-    st.metric(
-        "SON İŞLEM",
-        f"{metrics['price']:.4f}"
-        if metrics["price"] is not None else "VERİ YOK"
-    )
-
-with c2:
-
-    st.metric(
-        "SPREAD",
-        f"{metrics['spread']:.6f}"
-        if metrics["spread"] is not None else "VERİ YOK"
-    )
-
-with c3:
-
-    st.metric(
-        "İŞLEM SAYISI",
-        metrics["trade_count"]
-    )
-
-with c4:
-
-    st.metric(
-        "İŞLEM HACMİ",
-        f"{metrics['trade_volume']:,.0f}"
-    )
-
-
-# ==========================================
-# 8. YENİ MATEMATİKSEL ÖLÇÜMLER
-# ==========================================
-
-st.subheader("Matematiksel ölçüm sonuçları")
-
-a, b, c = st.columns(3)
-
-with a:
-
-    st.metric(
-        "Kotasyon Dengesizliği",
-        f"{metrics['quote_imbalance']:.4f}"
-        if metrics["quote_imbalance"] is not None
-        else "VERİ YOK"
-    )
-
-with b:
-
-    st.metric(
-        "Order Flow Imbalance",
-        f"{metrics['ofi']:.2f}"
-        if metrics["ofi"] is not None
-        else "VERİ YOK"
-    )
-
-with c:
-
-    st.metric(
-        "Gerçekleşen Oynaklık",
-        f"{metrics['realized_volatility']:.6f}"
-        if metrics["realized_volatility"] is not None
-        else "VERİ YOK"
-    )
-
-
-d, e, f = st.columns(3)
-
-with d:
-
-    st.metric(
-        "İşlem Etkisi",
-        f"{metrics['price_impact']:.8f}"
-        if metrics["price_impact"] is not None
-        else "VERİ YOK"
-    )
-
-with e:
-
-    st.metric(
-        "Hacim Sapması",
-        f"{metrics['volume_surprise']:.3f}"
-        if metrics["volume_surprise"] is not None
-        else "VERİ YOK"
-    )
-
-with f:
-
-    st.metric(
-        "Fiyat Verimliliği",
-        f"{metrics['price_efficiency']:.4f}"
-        if metrics["price_efficiency"] is not None
-        else "VERİ YOK"
-    )
-
-
-# ==========================================
-# 9. VERİ KALİTESİ KONTROLÜ
-# ==========================================
-
-st.divider()
-
-st.subheader("Veri doğrulama")
-
-q1, q2, q3, q4 = st.columns(4)
-
-with q1:
-
-    st.metric(
-        "İşlem verisi",
-        "MEVCUT" if quality["trade_available"] else "YOK"
-    )
-
-with q2:
-
-    st.metric(
-        "Kotasyon verisi",
-        "MEVCUT" if quality["quote_available"] else "YOK"
-    )
-
-with q3:
-
-    st.metric(
-        "Son işlem yaşı",
-        f"{quality['trade_age']:.2f} sn"
-        if quality["trade_age"] is not None
-        else "YOK"
-    )
-
-with q4:
-
-    st.metric(
-        "Son kotasyon yaşı",
-        f"{quality['quote_age']:.2f} sn"
-        if quality["quote_age"] is not None
-        else "YOK"
-    )
-
-
-# ==========================================
-# 10. FİYAT GRAFİĞİ
-# ==========================================
-
-if trades:
-
-    df = pd.DataFrame(trades)
-
-    fig = go.Figure()
-
-    fig.add_trace(
-        go.Scatter(
-            x=df["timestamp"],
-            y=df["price"],
-            mode="lines",
-            name="IEX işlem fiyatı"
-        )
-    )
-
-    fig.update_layout(
-        title="Gerçek IEX işlem fiyatı",
-        xaxis_title="Zaman (UTC)",
-        yaxis_title="Fiyat (USD)",
-        template="plotly_dark",
-        height=450
-    )
-
-    st.plotly_chart(
-        fig,
+    start_clicked = st.button(
+        "BAŞLAT",
         use_container_width=True
     )
 
+with col2:
+    stop_clicked = st.button(
+        "DURDUR",
+        use_container_width=True
+    )
 
-# ==========================================
-# 11. HAM VERİ
-# ==========================================
+if start_clicked:
 
-with st.expander("Ham işlem kayıtları"):
+    if not api_key or not api_secret:
+        st.sidebar.error("API bilgilerini gir.")
 
-    if trades:
-
-        st.dataframe(
-            pd.DataFrame(trades),
-            use_container_width=True
-        )
-
-    else:
-
-        st.info("Henüz işlem verisi alınmadı.")
-
-
-with st.expander("Ham kotasyon kayıtları"):
-
-    if quotes:
-
-        st.dataframe(
-            pd.DataFrame(quotes),
-            use_container_width=True
-        )
+    elif not valid_symbols:
+        st.sidebar.error("Sembol listesini kontrol et.")
 
     else:
+        if worker:
+            worker.stop()
 
-        st.info("Henüz kotasyon verisi alınmadı.")
+        worker = MarketStream(
+            api_key,
+            api_secret,
+            symbols
+        )
+
+        st.session_state.market_stream = worker
+        worker.start()
+
+if stop_clicked:
+
+    if worker:
+        worker.stop()
 
 
-# ==========================================
-# 12. OTOMATİK YENİLEME
-# ==========================================
+# --------------------------------------------------
+# 4. CANLI ANALİZ PANELİ
+# --------------------------------------------------
 
-if engine.running:
+worker = st.session_state.market_stream
 
-    time.sleep(1)
-    st.rerun()
+if worker:
+
+    st_autorefresh_available = True
+
+    try:
+        from streamlit_autorefresh import st_autorefresh
+        st_autorefresh(interval=1000, key="market_refresh")
+    except ImportError:
+        st_autorefresh_available = False
+
+    st.subheader("Bağlantı Durumu")
+
+    with worker.lock:
+        current_status = worker.status
+        current_error = worker.error
+        event_count = worker.event_count
+
+    st.write("Durum:", current_status)
+
+    if current_error:
+        st.error(current_error)
+
+    st.metric("Alınan Veri Mesajı", event_count)
+
+    rows = worker.snapshot()
+
+    if rows:
+
+        df = pd.DataFrame(rows)
+
+        st.subheader("Gerçek Zamanlı Piyasa Ölçümleri")
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.subheader("Sembol Bazlı Detay")
+
+        selected = st.selectbox(
+            "Hisse seç",
+            symbols
+        )
+
+        selected_row = df[
+            df["Sembol"] == selected
+        ]
+
+        if not selected_row.empty:
+
+            row = selected_row.iloc[0]
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Son İşlem",
+                str(row["Son İşlem"])
+            )
+
+            b.metric(
+                "Spread (bps)",
+                str(row["Spread (bps)"])
+            )
+
+            c.metric(
+                "Kotasyon Dengesizliği",
+                str(row["Kotasyon Dengesizliği"])
+            )
+
+            st.write(
+                "Son 60 saniye işlem sayısı:",
+                row["60sn İşlem Sayısı"]
+            )
+
+            st.write(
+                "Son 60 saniye hacim:",
+                row["60sn Hacim"]
+            )
+
+            st.write(
+                "Son 60 saniye fiyat değişimi (bps):",
+                row["60sn Fiyat Değişimi (bps)"]
+            )
+
+    st.caption(
+        "Veri kaynağı: Alpaca IEX. "
+        "IEX verisi tüm ABD piyasasını temsil etmez."
+    )
+
+else:
+
+    st.info(
+        "Henüz bağlantı başlatılmadı. "
+        "API bilgilerini girip BAŞLAT düğmesine bas."
+    )
+
+
+# --------------------------------------------------
+# 5. VERİ KALİTESİ UYARISI
+# --------------------------------------------------
+
+st.divider()
+
+st.subheader("Veri Kalitesi")
+
+st.write(
+    "Bu sürüm gerçek veri akışını, mesaj sayısını, "
+    "kotasyon dengesini ve veri yaşını izler."
+)
+
+st.warning(
+    "Veri akışı gelmemesi sıfır fiyat anlamına gelmez. "
+    "Eksik veriler boş bırakılır. IEX kapsamı dışındaki "
+    "işlemler bu sistemde görünmez."
+)
+
+st.caption(
+    "Bu uygulama veri izleme ve araştırma içindir. "
+    "Otomatik emir göndermez."
+        )
+            
