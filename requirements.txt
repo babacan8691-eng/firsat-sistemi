@@ -1,6 +1,5 @@
+streamlit>=1.40.0
+pandas>=2.2.0
+websocket-client>=1.8.0
+streamlit-autorefresh>=1.0.1
 
-streamlit
-pandas
-numpy
-plotly
-websocket-client
