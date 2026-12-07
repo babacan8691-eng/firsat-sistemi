@@ -1,32 +1,83 @@
 
 import json
 import time
-import re
-import hashlib
+import math
+import queue
 import threading
-from collections import deque
+from collections import defaultdict, deque
+from datetime import datetime, timezone
 
+import requests
 import pandas as pd
 import streamlit as st
 import websocket
 
-from streamlit_autorefresh import st_autorefresh
 
+# =====================================================
+# NASDAQ / FINNHUB REAL-TIME RESEARCH ENGINE
+# =====================================================
 
 st.set_page_config(
-    page_title="NASDAQ Mikro Piyasa Analizi",
+    page_title="Finnhub Market Intelligence",
     page_icon="📊",
     layout="wide"
 )
 
+st.title("NASDAQ | Market Intelligence Engine")
+st.caption(
+    "Finnhub · Real-time US trades · Quantitative market measurements"
+)
 
-# ==================================================
-# 1. WEBSOCKET YÖNETİCİSİ
-# ==================================================
 
-class MarketStream:
+# =====================================================
+# 1. API KEY VALIDATION
+# =====================================================
 
-    def __init__(self):
+def validate_api_key(api_key):
+
+    try:
+        response = requests.get(
+            "https://finnhub.io/api/v1/stock/market-status",
+            params={"exchange": "US"},
+            headers={"X-Finnhub-Token": api_key},
+            timeout=12
+        )
+
+        if response.status_code == 200:
+            result = response.json()
+
+            if "isOpen" in result:
+                return True, result
+
+            return False, "API yanıtı beklenen formatta değil."
+
+        if response.status_code == 401:
+            return False, "API anahtarı geçersiz veya kabul edilmedi."
+
+        if response.status_code == 403:
+            return False, "API erişim izni reddedildi."
+
+        if response.status_code == 429:
+            return False, "API istek sınırına ulaşıldı."
+
+        return False, f"HTTP hata kodu: {response.status_code}"
+
+    except requests.RequestException:
+        return False, "Finnhub sunucusuna ulaşılamadı."
+
+
+# =====================================================
+# 2. WEBSOCKET WORKER
+# =====================================================
+
+class FinnhubStream:
+
+    def __init__(self, api_key, symbols):
+
+        self.api_key = api_key
+        self.symbols = symbols
+
+        self.events = queue.Queue(maxsize=20000)
 
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -34,211 +85,73 @@ class MarketStream:
         self.thread = None
         self.ws = None
 
-        self.api_key = None
-        self.api_secret = None
-        self.symbols = []
-
-        self.status = "Bağlantı bekleniyor"
+        self.status = "Hazır"
         self.error = ""
-        self.event_count = 0
-        self.authenticated = False
-        self.subscribed = False
+        self.message_count = 0
+        self.dropped_events = 0
 
-        self.data = {}
+    def publish(self, event):
 
-    def start(self, api_key, api_secret, symbols):
+        try:
+            self.events.put_nowait(event)
 
-        with self.lock:
+        except queue.Full:
 
-            if self.thread and self.thread.is_alive():
-                return False, "Mevcut bağlantı zaten çalışıyor."
-
-            self.api_key = api_key
-            self.api_secret = api_secret
-            self.symbols = symbols
-
-            self.stop_event = threading.Event()
-
-            self.data = {
-                symbol: {
-                    "price": None,
-                    "size": None,
-                    "trade_time": None,
-                    "bid": None,
-                    "ask": None,
-                    "bid_size": None,
-                    "ask_size": None,
-                    "quote_time": None,
-                    "received_at": None,
-                    "trades": deque()
-                }
-                for symbol in symbols
-            }
-
-            self.status = "Bağlanıyor"
-            self.error = ""
-            self.event_count = 0
-            self.authenticated = False
-            self.subscribed = False
-
-            self.thread = threading.Thread(
-                target=self.run,
-                daemon=True
-            )
-
-            self.thread.start()
-
-            return True, "Bağlantı başlatıldı."
-
-    def stop(self):
-
-        self.stop_event.set()
-
-        ws = self.ws
-
-        if ws:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
-        thread = self.thread
-
-        if thread and thread.is_alive():
-            thread.join(timeout=3)
-
-        with self.lock:
-            self.status = "Durduruldu"
-            self.authenticated = False
-            self.subscribed = False
+            with self.lock:
+                self.dropped_events += 1
 
     def on_open(self, ws):
 
         with self.lock:
-            self.status = "Kimlik doğrulanıyor"
+            self.status = "WebSocket bağlı"
+            self.error = ""
 
-        ws.send(json.dumps({
-            "action": "auth",
-            "key": self.api_key,
-            "secret": self.api_secret
-        }))
+        for symbol in self.symbols:
+
+            ws.send(json.dumps({
+                "type": "subscribe",
+                "symbol": symbol
+            }))
 
     def on_message(self, ws, message):
 
         try:
 
-            messages = json.loads(message)
+            payload = json.loads(message)
 
-            if isinstance(messages, dict):
-                messages = [messages]
+            if payload.get("type") == "trade":
 
-            for item in messages:
+                received_at = time.time()
 
-                msg_type = item.get("T")
+                for trade in payload.get("data", []):
 
-                # Bağlantı mesajı
-                if msg_type == "success":
+                    event = {
+                        "symbol": trade.get("s"),
+                        "price": float(trade["p"]),
+                        "volume": float(trade["v"]),
+                        "exchange_time": int(trade["t"]),
+                        "received_at": received_at,
+                        "conditions": trade.get("c", [])
+                    }
 
-                    msg = item.get("msg")
-
-                    if msg == "authenticated":
-
-                        with self.lock:
-                            self.authenticated = True
-                            self.status = "Kimlik doğrulandı"
-
-                        ws.send(json.dumps({
-                            "action": "subscribe",
-                            "trades": self.symbols,
-                            "quotes": self.symbols
-                        }))
-
-                    elif msg == "connected":
-
-                        with self.lock:
-                            self.status = "Sunucuya bağlandı"
-
-                    continue
-
-                # Abonelik onayı
-                if msg_type == "subscription":
+                    self.publish(event)
 
                     with self.lock:
-                        self.subscribed = True
-                        self.status = "Veri aboneliği onaylandı"
+                        self.message_count += 1
 
-                    continue
+            elif payload.get("type") == "ping":
+                pass
 
-                # Sunucu hatası
-                if msg_type == "error":
-
-                    code = item.get("code")
-                    message_text = item.get("msg", "Bilinmeyen hata")
-
-                    with self.lock:
-
-                        self.error = (
-                            f"Alpaca hata {code}: {message_text}"
-                        )
-
-                        self.status = "Bağlantı hatası"
-
-                    if code == 406:
-                        self.stop_event.set()
-
-                    continue
-
-                symbol = item.get("S")
-
-                if symbol not in self.data:
-                    continue
-
-                now = time.time()
-
-                with self.lock:
-
-                    record = self.data[symbol]
-
-                    record["received_at"] = now
-                    self.event_count += 1
-
-                    # Gerçek işlem verisi
-                    if msg_type == "t":
-
-                        price = float(item["p"])
-                        size = int(item["s"])
-
-                        record["price"] = price
-                        record["size"] = size
-                        record["trade_time"] = item.get("t")
-
-                        record["trades"].append(
-                            (now, price, size)
-                        )
-
-                    # Gerçek alış-satış kotasyonu
-                    elif msg_type == "q":
-
-                        record["bid"] = float(item["bp"])
-                        record["ask"] = float(item["ap"])
-
-                        record["bid_size"] = int(item["bs"])
-                        record["ask_size"] = int(item["as"])
-
-                        record["quote_time"] = item.get("t")
-
-        except Exception as exc:
+        except Exception:
 
             with self.lock:
-                self.error = str(exc)
+                self.error = "Gelen mesaj işlenemedi."
 
     def on_error(self, ws, error):
 
         with self.lock:
-
-            if not self.stop_event.is_set():
-                self.error = str(error)
-                self.status = "Ağ bağlantısı hatası"
+            self.status = "Bağlantı hatası"
+            self.error = "WebSocket bağlantısı hata verdi."
 
     def on_close(self, ws, code, message):
 
@@ -249,16 +162,19 @@ class MarketStream:
 
     def run(self):
 
-        url = "wss://stream.data.alpaca.markets/v2/iex"
+        url = (
+            "wss://ws.finnhub.io/?token="
+            + self.api_key
+        )
 
-        retry_delay = 3
+        retry_delay = 2
 
         while not self.stop_event.is_set():
 
             try:
 
                 with self.lock:
-                    self.status = "Alpaca sunucusuna bağlanılıyor"
+                    self.status = "Sunucuya bağlanılıyor"
 
                 self.ws = websocket.WebSocketApp(
                     url,
@@ -273,157 +189,87 @@ class MarketStream:
                     ping_timeout=10
                 )
 
-            except Exception as exc:
+            except Exception:
 
                 with self.lock:
-                    self.error = str(exc)
-                    self.status = "Bağlantı kesildi"
+                    self.status = "Yeniden bağlantı bekleniyor"
 
             if self.stop_event.is_set():
                 break
 
-            # Ağ kopmasında kontrollü yeniden bağlanma.
-            # 406 hatasında yeniden bağlanma yapılmaz.
             self.stop_event.wait(retry_delay)
 
-            retry_delay = min(retry_delay * 2, 30)
+            retry_delay = min(
+                retry_delay * 2,
+                30
+            )
 
         with self.lock:
             self.status = "Durduruldu"
 
-    def snapshot(self):
+    def start(self):
 
-        now = time.time()
-        result = []
+        if self.thread and self.thread.is_alive():
+            return
+
+        self.stop_event.clear()
+
+        self.thread = threading.Thread(
+            target=self.run,
+            daemon=True
+        )
+
+        self.thread.start()
+
+    def stop(self):
+
+        self.stop_event.set()
+
+        if self.ws:
+
+            try:
+                self.ws.close()
+
+            except Exception:
+                pass
 
         with self.lock:
-
-            for symbol, record in self.data.items():
-
-                trades = record["trades"]
-
-                while (
-                    trades
-                    and now - trades[0][0] > 60
-                ):
-                    trades.popleft()
-
-                bid = record["bid"]
-                ask = record["ask"]
-
-                imbalance = None
-                spread = None
-                midpoint = None
-
-                if (
-                    bid is not None
-                    and ask is not None
-                    and bid > 0
-                    and ask >= bid
-                ):
-
-                    midpoint = (bid + ask) / 2
-
-                    if midpoint > 0:
-
-                        spread = (
-                            (ask - bid) / midpoint
-                        ) * 10000
-
-                bs = record["bid_size"]
-                ass = record["ask_size"]
-
-                if (
-                    bs is not None
-                    and ass is not None
-                    and bs + ass > 0
-                ):
-
-                    imbalance = (
-                        (bs - ass) / (bs + ass)
-                    )
-
-                price_change = None
-
-                if len(trades) >= 2:
-
-                    first = trades[0][1]
-                    last = trades[-1][1]
-
-                    if first > 0:
-
-                        price_change = (
-                            (last - first) / first
-                        ) * 10000
-
-                data_age = None
-
-                if record["received_at"]:
-
-                    data_age = round(
-                        now - record["received_at"],
-                        2
-                    )
-
-                result.append({
-
-                    "Sembol": symbol,
-                    "Son İşlem": record["price"],
-                    "İşlem Miktarı": record["size"],
-                    "Bid": bid,
-                    "Ask": ask,
-                    "Bid Miktarı": bs,
-                    "Ask Miktarı": ass,
-                    "Spread (bps)": spread,
-                    "Kotasyon Dengesizliği": imbalance,
-                    "60sn İşlem Sayısı": len(trades),
-
-                    "60sn Hacim": sum(
-                        x[2] for x in trades
-                    ),
-
-                    "60sn Fiyat Değişimi (bps)": price_change,
-                    "Veri Yaşı (sn)": data_age,
-                    "Son İşlem Zamanı": record["trade_time"]
-                })
-
-        return result
+            self.status = "Durduruldu"
 
 
-# ==================================================
-# 2. TEK HESAP İÇİN TEK YÖNETİCİ
-# ==================================================
+# =====================================================
+# 3. SESSION STATE
+# =====================================================
 
-@st.cache_resource
-def get_manager(account_fingerprint):
+if "finnhub_worker" not in st.session_state:
+    st.session_state.finnhub_worker = None
 
-    return MarketStream()
+if "market_history" not in st.session_state:
+    st.session_state.market_history = defaultdict(
+        lambda: deque(maxlen=20000)
+    )
+
+if "market_status" not in st.session_state:
+    st.session_state.market_status = None
+
+if "api_validated" not in st.session_state:
+    st.session_state.api_validated = False
 
 
-# ==================================================
-# 3. PANEL
-# ==================================================
+# =====================================================
+# 4. SIDEBAR
+# =====================================================
 
-st.title("NASDAQ | Gerçek Zamanlı Analiz Motoru")
-
-st.caption(
-    "Alpaca IEX | WebSocket | Mikro Piyasa Ölçümleri"
-)
-
-st.sidebar.header("API Bağlantısı")
+st.sidebar.title("Veri Merkezi")
 
 api_key = st.sidebar.text_input(
-    "Alpaca API Key",
-    type="password"
-)
-
-api_secret = st.sidebar.text_input(
-    "Alpaca Secret Key",
-    type="password"
+    "Finnhub API Key",
+    type="password",
+    placeholder="API anahtarını gir"
 )
 
 symbols_input = st.sidebar.text_input(
-    "Hisse Sembolleri",
+    "Hisse sembolleri",
     value="AAPL,MSFT,NVDA,AMZN,GOOGL,TSLA,META,AMD,AVGO,COST"
 )
 
@@ -434,221 +280,415 @@ symbols = list(dict.fromkeys(
 ))
 
 valid_symbols = (
-    1 <= len(symbols) <= 30
+    1 <= len(symbols) <= 50
     and all(
-        re.fullmatch(r"[A-Z0-9.-]+", x)
+        x.replace(".", "").replace("-", "").isalnum()
         for x in symbols
     )
 )
 
+st.sidebar.caption(
+    "Yalnızca US hisse sembolleri kullanın. "
+    "Sembol abonelik sınırını hesabınızın planından doğrulayın."
+)
+
 if not valid_symbols:
-
-    st.sidebar.error(
-        "Geçersiz sembol listesi. En fazla 30 sembol."
-    )
+    st.sidebar.error("Sembol listesi geçersiz.")
 
 
-# ==================================================
-# 4. BAŞLAT / DURDUR
-# ==================================================
+# =====================================================
+# 5. START / STOP
+# =====================================================
 
-if "active_manager" not in st.session_state:
-    st.session_state.active_manager = None
-
-manager = st.session_state.active_manager
-
-start_clicked = st.sidebar.button(
-    "BAĞLANTIYI BAŞLAT",
-    width="stretch"
+start_button = st.sidebar.button(
+    "API DOĞRULA VE BAŞLAT",
+    use_container_width=True
 )
 
-stop_clicked = st.sidebar.button(
+stop_button = st.sidebar.button(
     "BAĞLANTIYI DURDUR",
-    width="stretch"
+    use_container_width=True
 )
 
-if start_clicked:
+if start_button:
 
-    if not api_key or not api_secret:
-
-        st.sidebar.error("API bilgilerini gir.")
+    if not api_key:
+        st.sidebar.error("API Key girilmedi.")
 
     elif not valid_symbols:
-
-        st.sidebar.error("Sembol listesini kontrol et.")
+        st.sidebar.error("Sembol listesini kontrol edin.")
 
     else:
 
-        fingerprint = hashlib.sha256(
-            api_key.encode()
-        ).hexdigest()
+        with st.spinner("API anahtarı doğrulanıyor..."):
 
-        new_manager = get_manager(fingerprint)
+            valid, result = validate_api_key(api_key)
 
-        if manager and manager is not new_manager:
-            manager.stop()
+        if valid:
 
-        success, message = new_manager.start(
-            api_key,
-            api_secret,
-            symbols
-        )
+            old_worker = st.session_state.finnhub_worker
 
-        st.session_state.active_manager = new_manager
+            if old_worker:
+                old_worker.stop()
 
-        if success:
-            st.sidebar.success(message)
+            st.session_state.market_history = defaultdict(
+                lambda: deque(maxlen=20000)
+            )
+
+            worker = FinnhubStream(
+                api_key,
+                symbols
+            )
+
+            st.session_state.finnhub_worker = worker
+            st.session_state.market_status = result
+            st.session_state.api_validated = True
+
+            worker.start()
+
+            st.sidebar.success("API doğrulandı.")
+
         else:
-            st.sidebar.warning(message)
 
-if stop_clicked:
-
-    if manager:
-
-        manager.stop()
-
-        st.sidebar.success(
-            "Bağlantı durduruldu."
-        )
+            st.session_state.api_validated = False
+            st.sidebar.error(result)
 
 
-# ==================================================
-# 5. CANLI VERİ GÖSTERİMİ
-# ==================================================
+if stop_button:
 
-manager = st.session_state.active_manager
+    worker = st.session_state.finnhub_worker
 
-if manager:
+    if worker:
+        worker.stop()
 
-    if manager.thread and manager.thread.is_alive():
+
+# =====================================================
+# 6. LIVE DATA PROCESSING
+# =====================================================
+
+worker = st.session_state.finnhub_worker
+
+if worker:
+
+    try:
+
+        from streamlit_autorefresh import st_autorefresh
 
         st_autorefresh(
             interval=1000,
-            key="live_refresh"
+            key="finnhub_refresh"
         )
 
-    with manager.lock:
+    except ImportError:
+        st.warning("Otomatik yenileme kütüphanesi eksik.")
 
-        status = manager.status
-        error = manager.error
-        event_count = manager.event_count
-        authenticated = manager.authenticated
-        subscribed = manager.subscribed
+    history = st.session_state.market_history
 
-    st.subheader("Bağlantı Durumu")
+    # Gelen mesajları ana Streamlit iş parçacığında işle.
 
-    st.write("Sunucu:", status)
+    while True:
 
-    st.write(
-        "Kimlik doğrulaması:",
-        "Başarılı" if authenticated else "Bekleniyor"
+        try:
+            event = worker.events.get_nowait()
+
+        except queue.Empty:
+            break
+
+        symbol = event["symbol"]
+
+        if symbol in symbols:
+            history[symbol].append(event)
+
+
+    # =================================================
+    # 7. QUANTITATIVE MEASUREMENTS
+    # =================================================
+
+    def calculate_metrics(symbol, records):
+
+        now = time.time()
+
+        recent = [
+            x for x in records
+            if now - x["received_at"] <= 60
+        ]
+
+        if not recent:
+            return None
+
+        prices = [x["price"] for x in recent]
+        volumes = [x["volume"] for x in recent]
+
+        total_volume = sum(volumes)
+        trade_count = len(recent)
+
+        weighted_price = (
+            sum(
+                x["price"] * x["volume"]
+                for x in recent
+            ) / total_volume
+            if total_volume > 0
+            else None
+        )
+
+        first_price = prices[0]
+        last_price = prices[-1]
+
+        change_bps = (
+            (last_price / first_price - 1) * 10000
+            if first_price > 0
+            else None
+        )
+
+        returns = []
+
+        for i in range(1, len(prices)):
+
+            if prices[i - 1] > 0 and prices[i] > 0:
+
+                returns.append(
+                    math.log(prices[i] / prices[i - 1])
+                    * 10000
+                )
+
+        realized_volatility = (
+            math.sqrt(sum(x * x for x in returns))
+            if returns
+            else None
+        )
+
+        avg_trade_size = (
+            total_volume / trade_count
+            if trade_count > 0
+            else None
+        )
+
+        latest = recent[-1]
+
+        estimated_timestamp_difference = (
+            latest["received_at"]
+            - latest["exchange_time"] / 1000
+        )
+
+        return {
+
+            "Sembol": symbol,
+
+            "Son fiyat": last_price,
+
+            "Son işlem miktarı": volumes[-1],
+
+            "60sn işlem sayısı": trade_count,
+
+            "60sn toplam hacim": total_volume,
+
+            "60sn hacim hızı": total_volume / 60,
+
+            "Ortalama işlem miktarı": avg_trade_size,
+
+            "İşlem VWAP": weighted_price,
+
+            "Net fiyat değişimi (bps)": change_bps,
+
+            "Gerçekleşen oynaklık (bps)": realized_volatility,
+
+            "Son mesajın tahmini zaman farkı (sn)": (
+                round(estimated_timestamp_difference, 3)
+            ),
+
+            "Son işlem zamanı UTC": datetime.fromtimestamp(
+                latest["exchange_time"] / 1000,
+                tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+        }
+
+
+    rows = []
+
+    for symbol in symbols:
+
+        result = calculate_metrics(
+            symbol,
+            history[symbol]
+        )
+
+        if result:
+            rows.append(result)
+
+
+    # =================================================
+    # 8. CONNECTION STATUS
+    # =================================================
+
+    st.subheader("Bağlantı ve Veri Durumu")
+
+    with worker.lock:
+
+        status = worker.status
+        error = worker.error
+        message_count = worker.message_count
+        dropped = worker.dropped_events
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("Bağlantı", status)
+
+    c2.metric(
+        "Alınan işlem mesajı",
+        message_count
     )
 
-    st.write(
-        "Abonelik:",
-        "Onaylandı" if subscribed else "Bekleniyor"
+    c3.metric(
+        "Kuyrukta kaybolan kayıt",
+        dropped
     )
 
     if error:
-        st.error(error)
+        st.warning(error)
 
-    st.metric(
-        "Alınan Gerçek Veri Mesajı",
-        event_count
-    )
+    market_status = st.session_state.market_status
 
-    rows = manager.snapshot()
+    if market_status:
 
-    df = pd.DataFrame(rows)
-
-    st.subheader("Gerçek Zamanlı Piyasa Ölçümleri")
-
-    st.dataframe(
-        df,
-        width="stretch",
-        hide_index=True
-    )
-
-    st.subheader("Sembol Bazlı Analiz")
-
-    selected = st.selectbox(
-        "Hisse seç",
-        symbols
-    )
-
-    selected_row = df[
-        df["Sembol"] == selected
-    ]
-
-    if not selected_row.empty:
-
-        row = selected_row.iloc[0]
-
-        c1, c2, c3 = st.columns(3)
-
-        c1.metric(
-            "Son İşlem Fiyatı",
-            str(row["Son İşlem"])
+        st.write(
+            "ABD piyasası durumu:",
+            "Açık" if market_status["isOpen"] else "Kapalı"
         )
 
-        c2.metric(
-            "Spread (bps)",
-            str(row["Spread (bps)"])
+        st.caption(
+            "Piyasa durumu API doğrulama anındaki bilgidir."
         )
 
-        c3.metric(
-            "Kotasyon Dengesizliği",
-            str(row["Kotasyon Dengesizliği"])
+
+    # =================================================
+    # 9. LIVE ANALYSIS TABLE
+    # =================================================
+
+    st.divider()
+
+    st.subheader("Gerçek Zamanlı Ölçüm Tablosu")
+
+    if rows:
+
+        df = pd.DataFrame(rows)
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True
         )
 
-        c4, c5, c6 = st.columns(3)
+        st.subheader("Sembol Detayı")
 
-        c4.metric(
-            "60sn İşlem Sayısı",
-            row["60sn İşlem Sayısı"]
+        selected = st.selectbox(
+            "Analiz edilecek sembol",
+            symbols
         )
 
-        c5.metric(
-            "60sn Hacim",
-            row["60sn Hacim"]
+        selected_data = next(
+            (
+                row for row in rows
+                if row["Sembol"] == selected
+            ),
+            None
         )
 
-        c6.metric(
-            "Veri Yaşı (sn)",
-            str(row["Veri Yaşı (sn)"])
+        if selected_data:
+
+            a, b, c = st.columns(3)
+
+            a.metric(
+                "Son fiyat",
+                f"${selected_data['Son fiyat']:.4f}"
+            )
+
+            b.metric(
+                "60 saniyelik hacim",
+                f"{selected_data['60sn toplam hacim']:,.0f}"
+            )
+
+            c.metric(
+                "Net değişim",
+                (
+                    f"{selected_data['Net fiyat değişimi (bps)']:.2f} bps"
+                    if selected_data["Net fiyat değişimi (bps)"] is not None
+                    else "Hesaplanamadı"
+                )
+            )
+
+            st.write(
+                "İşlem VWAP:",
+                selected_data["İşlem VWAP"]
+            )
+
+            st.write(
+                "Gerçekleşen oynaklık:",
+                selected_data["Gerçekleşen oynaklık (bps)"]
+            )
+
+            st.write(
+                "Son mesajın tahmini zaman farkı:",
+                selected_data[
+                    "Son mesajın tahmini zaman farkı (sn)"
+                ],
+                "saniye"
+            )
+
+            chart_data = pd.DataFrame(
+                [
+                    {
+                        "Zaman": datetime.fromtimestamp(
+                            x["exchange_time"] / 1000,
+                            tz=timezone.utc
+                        ),
+                        "Fiyat": x["price"]
+                    }
+                    for x in history[selected]
+                ]
+            )
+
+            if not chart_data.empty:
+
+                st.subheader("Alınan İşlemlerin Fiyat Akışı")
+
+                st.line_chart(
+                    chart_data.set_index("Zaman")["Fiyat"]
+                )
+
+    else:
+
+        st.info(
+            "Henüz işlem mesajı alınmadı. "
+            "Piyasa kapalı olabilir veya seçili sembollerde "
+            "akış henüz gelmemiş olabilir."
         )
+
 
 else:
 
     st.info(
-        "API bilgilerini girip bağlantıyı başlat."
+        "API anahtarını girip bağlantıyı başlatın."
     )
 
 
-# ==================================================
-# 6. VERİ KALİTESİ
-# ==================================================
+# =====================================================
+# 10. DATA LIMITATIONS
+# =====================================================
 
 st.divider()
 
-st.subheader("Veri Kalitesi Kontrolü")
+st.subheader("Veri kapsamı ve ölçüm sınırları")
 
-st.write(
-    "Kaynak: Alpaca IEX"
-)
-
-st.write(
-    "IEX verileri tüm ABD borsalarının toplam işlem "
-    "hacmini temsil etmez."
-)
-
-st.warning(
-    "Veri gelmediğinde eski fiyat canlı fiyat olarak "
-    "kullanılmaz. Boş veriler None olarak gösterilir."
-)
-
-st.caption(
-    "Bu uygulama yalnızca piyasa verisi izler. "
-    "Otomatik işlem veya emir göndermez."
-        )
-                        
+st.write("""
+- Veri kaynağı Finnhub US Stocks WebSocket işlem akışıdır.
+- VWAP yalnızca bu oturumda alınan işlemlerden hesaplanır.
+- 60 saniyelik ölçümler kayan zaman penceresine dayanır.
+- Oynaklık ölçümü alınan işlem fiyatlarından hesaplanır.
+- Zaman farkı, yerel saat ile sağlayıcı zaman damgası arasındaki
+  yaklaşık farktır; kesin ağ gecikmesi değildir.
+- Bu akışta Bid/Ask emir defteri bulunmadığından spread,
+  gerçek alış-satış baskısı ve emir defteri dengesizliği hesaplanmaz.
+- Eksik veri sıfır kabul edilmez.
+- Bu sürüm otomatik alım-satım emri göndermez.
+""")
