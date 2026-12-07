@@ -1,11 +1,11 @@
 
 import json
-import time
 import math
+import time
 import threading
 import statistics
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 
 import requests
@@ -15,19 +15,13 @@ import websocket
 
 
 # =========================================================
-# 1. UYGULAMA AYARLARI
+# 1. AYARLAR
 # =========================================================
 
 st.set_page_config(
     page_title="NASDAQ Quantitative Research",
     page_icon="📊",
     layout="wide"
-)
-
-st.title("NASDAQ | Quantitative Research Engine")
-st.caption(
-    "Finnhub WebSocket | Gerçek işlem akışı | "
-    "Matematiksel ölçümler | İslami uygunluk ön taraması"
 )
 
 NY = ZoneInfo("America/New_York")
@@ -44,9 +38,62 @@ CANDIDATES = [
     "AMAT", "ISRG", "BKNG", "SBUX", "ADP"
 ]
 
+st.title("NASDAQ | Quantitative Research Engine")
+st.caption(
+    "Finnhub WebSocket | Gerçek işlem akışı | "
+    "Matematiksel araştırma | Veri kalite denetimi"
+)
+
 
 # =========================================================
-# 2. API PROFİL VERİSİ
+# 2. YARDIMCI FONKSİYONLAR
+# =========================================================
+
+def market_session_status():
+
+    now = datetime.now(NY)
+
+    if now.weekday() >= 5:
+        return "Hafta sonu", False
+
+    current = now.time()
+
+    if dt_time(9, 30) <= current < dt_time(16, 0):
+        return "Normal işlem saatleri", True
+
+    if current < dt_time(9, 30):
+        return "Piyasa açılmadı", False
+
+    return "Normal işlem saatleri sona erdi", False
+
+
+def safe_float(value):
+
+    try:
+        result = float(value)
+
+        if math.isfinite(result):
+            return result
+
+    except (TypeError, ValueError):
+        pass
+
+    return None
+
+
+def fmt_number(value, decimals=2):
+
+    if value is None:
+        return "Veri yok"
+
+    try:
+        return f"{float(value):,.{decimals}f}"
+    except (TypeError, ValueError):
+        return "Veri yok"
+
+
+# =========================================================
+# 3. ŞİRKET PROFİLİ
 # =========================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -54,28 +101,34 @@ def get_company_profile(symbol, api_key):
 
     response = requests.get(
         "https://finnhub.io/api/v1/stock/profile2",
-        params={"symbol": symbol},
-        headers={"X-Finnhub-Token": api_key},
+        params={
+            "symbol": symbol,
+            "token": api_key
+        },
         timeout=15
     )
 
     response.raise_for_status()
+
     data = response.json()
 
-    if not data:
+    if not isinstance(data, dict) or not data:
         return {}
 
-    # Finnhub marketCapitalization alanı milyon USD
-    market_cap = data.get("marketCapitalization")
+    market_cap_millions = safe_float(
+        data.get("marketCapitalization")
+    )
 
-    if market_cap is not None:
-        data["market_cap_usd"] = float(market_cap) * 1_000_000
+    if market_cap_millions is not None:
+        data["market_cap_usd"] = (
+            market_cap_millions * 1_000_000
+        )
 
     return data
 
 
 # =========================================================
-# 3. GERÇEK ZAMANLI VERİ MOTORU
+# 4. FINNHUB GERÇEK ZAMANLI VERİ MOTORU
 # =========================================================
 
 class FinnhubStream:
@@ -97,26 +150,22 @@ class FinnhubStream:
         self.received_messages = 0
         self.received_trades = 0
         self.reconnects = 0
+        self.invalid_messages = 0
 
-        self.started_at = time.time()
         self.connected_at = None
         self.last_message_at = None
+        self.last_trade_at = None
 
-        self.market_date = datetime.now(NY).date()
-
-        self.started_before_open = (
-            datetime.now(NY).time()
-            < datetime.strptime("09:30", "%H:%M").time()
-            and datetime.now(NY).weekday() < 5
-        )
+        self.session_started_at = None
+        self.session_started_before_open = False
 
         self.records = {
             symbol: {
-                "trades": deque(maxlen=100000),
-                "seen": set(),
-                "last_direction": 0,
+                "trades": deque(maxlen=20000),
                 "last_price": None,
-                "last_trade_time": None
+                "last_trade_time": None,
+                "session_turnover": 0.0,
+                "session_trade_count": 0
             }
             for symbol in symbols
         }
@@ -127,6 +176,15 @@ class FinnhubStream:
             return
 
         self.stop_event.clear()
+
+        self.session_started_at = time.time()
+
+        now = datetime.now(NY)
+
+        self.session_started_before_open = (
+            now.weekday() < 5
+            and now.time() <= dt_time(9, 30)
+        )
 
         self.thread = threading.Thread(
             target=self.run,
@@ -140,6 +198,7 @@ class FinnhubStream:
         self.stop_event.set()
 
         if self.ws:
+
             try:
                 self.ws.close()
             except Exception:
@@ -151,19 +210,28 @@ class FinnhubStream:
     def on_open(self, ws):
 
         with self.lock:
-
             self.connected_at = time.time()
-            self.status = "Bağlandı; abonelik gönderiliyor"
+            self.status = "Bağlandı; abonelikler gönderiliyor"
 
-        for symbol in self.symbols:
+        try:
 
-            ws.send(json.dumps({
-                "type": "subscribe",
-                "symbol": symbol
-            }))
+            for symbol in self.symbols:
 
-        with self.lock:
-            self.status = "Bağlandı; abonelikler gönderildi"
+                ws.send(json.dumps({
+                    "type": "subscribe",
+                    "symbol": symbol
+                }))
+
+            with self.lock:
+                self.status = "Abonelik mesajları gönderildi"
+
+        except Exception as exc:
+
+            with self.lock:
+                self.error = str(exc)
+                self.status = "Abonelik hatası"
+
+            ws.close()
 
     def on_message(self, ws, message):
 
@@ -171,65 +239,78 @@ class FinnhubStream:
 
             payload = json.loads(message)
 
+            if not isinstance(payload, dict):
+                return
+
             with self.lock:
 
                 self.received_messages += 1
                 self.last_message_at = time.time()
 
-            if payload.get("type") == "error":
+            message_type = payload.get("type")
+
+            if message_type == "error":
 
                 with self.lock:
                     self.error = str(payload)
-                    self.status = "API veri hatası"
+                    self.status = "Finnhub API hatası"
 
                 return
 
-            if payload.get("type") != "trade":
+            if message_type != "trade":
                 return
 
-            for trade in payload.get("data", []):
+            data = payload.get("data", [])
+
+            if not isinstance(data, list):
+                return
+
+            for trade in data:
 
                 symbol = trade.get("s")
 
                 if symbol not in self.records:
                     continue
 
-                price = float(trade["p"])
-                volume = float(trade["v"])
-                timestamp_ms = int(trade["t"])
+                price = safe_float(trade.get("p"))
+                volume = safe_float(trade.get("v"))
 
-                if price <= 0 or volume < 0:
+                try:
+                    timestamp_ms = int(trade["t"])
+                except (KeyError, TypeError, ValueError):
+                    timestamp_ms = None
+
+                if (
+                    price is None
+                    or volume is None
+                    or timestamp_ms is None
+                    or price <= 0
+                    or volume < 0
+                ):
+
+                    with self.lock:
+                        self.invalid_messages += 1
+
                     continue
 
                 timestamp = timestamp_ms / 1000
 
-                trade_date = datetime.fromtimestamp(
+                trade_datetime = datetime.fromtimestamp(
                     timestamp,
-                    timezone.utc
-                ).astimezone(NY).date()
+                    NY
+                )
 
-                # Yalnızca güncel New York işlem gününü kaydet
-                if trade_date != self.market_date:
+                current_date = datetime.now(NY).date()
+
+                if trade_datetime.date() != current_date:
                     continue
 
-                key = (
-                    timestamp_ms,
-                    price,
-                    volume,
-                    tuple(trade.get("c", []))
-                )
+                dollar_value = price * volume
 
                 with self.lock:
 
                     record = self.records[symbol]
 
-                    # Aynı kaydın tekrar işlenmesini engelle
-                    if key in record["seen"]:
-                        continue
-
-                    record["seen"].add(key)
-
-                    # Tick-rule yön tahmini
                     previous_price = record["last_price"]
 
                     if previous_price is None:
@@ -242,12 +323,7 @@ class FinnhubStream:
                         direction = -1
 
                     else:
-                        direction = record["last_direction"]
-
-                    if direction != 0:
-                        record["last_direction"] = direction
-
-                    dollar_value = price * volume
+                        direction = 0
 
                     record["trades"].append({
                         "timestamp": timestamp,
@@ -260,12 +336,17 @@ class FinnhubStream:
                     record["last_price"] = price
                     record["last_trade_time"] = timestamp
 
+                    record["session_turnover"] += dollar_value
+                    record["session_trade_count"] += 1
+
                     self.received_trades += 1
+                    self.last_trade_at = time.time()
 
         except Exception as exc:
 
             with self.lock:
                 self.error = str(exc)
+                self.invalid_messages += 1
 
     def on_error(self, ws, error):
 
@@ -282,14 +363,16 @@ class FinnhubStream:
 
     def run(self):
 
-        url = (
-            "wss://ws.finnhub.io/"
-            "?token=" + self.api_key
-        )
+        url = "wss://ws.finnhub.io/?token=" + self.api_key
+
+        delay = 5
 
         while not self.stop_event.is_set():
 
             try:
+
+                with self.lock:
+                    self.status = "Sunucuya bağlanılıyor"
 
                 self.ws = websocket.WebSocketApp(
                     url,
@@ -314,53 +397,51 @@ class FinnhubStream:
 
             with self.lock:
                 self.reconnects += 1
-                self.status = "Yeniden bağlanılıyor"
+                self.status = "Yeniden bağlantı bekleniyor"
 
-            self.stop_event.wait(5)
+            self.stop_event.wait(delay)
+            delay = min(delay * 2, 30)
 
         with self.lock:
             self.status = "Durduruldu"
 
     def snapshot(self):
 
-        now = time.time()
         output = []
 
         with self.lock:
 
             for symbol, record in self.records.items():
 
-                trades = list(record["trades"])
-
                 output.append({
                     "symbol": symbol,
-                    "trades": trades,
+                    "trades": list(record["trades"]),
                     "last_price": record["last_price"],
                     "last_trade_time": record["last_trade_time"],
-                    "last_direction": record["last_direction"]
+                    "session_turnover": record["session_turnover"],
+                    "session_trade_count": record["session_trade_count"]
                 })
 
         return output
 
 
 # =========================================================
-# 4. MATEMATİKSEL ANALİZ MOTORU
+# 5. MATEMATİKSEL ANALİZ MOTORU
 # =========================================================
 
 def analyze_symbol(record):
 
     now = time.time()
-
     trades = record["trades"]
 
     result = {
         "Sembol": record["symbol"],
         "Son Fiyat": None,
-        "Günlük Gözlenen Dolar Hacmi": None,
-        "İşlem Yoğunluğu": None,
+        "Gözlenen Dolar Hacmi": record["session_turnover"],
+        "İşlem Yoğunluğu / 60sn": None,
         "Yoğunluk Değişimi %": None,
-        "Medyan İşlem Büyüklüğü USD": None,
-        "P90 İşlem Büyüklüğü USD": None,
+        "Medyan İşlem USD": None,
+        "P90 İşlem USD": None,
         "Fiyat Etkisi": None,
         "Hacim Anomalisi": None,
         "Akış Dengesizliği": None,
@@ -368,42 +449,64 @@ def analyze_symbol(record):
         "Volatilite 1dk": None,
         "Volatilite 5dk": None,
         "Volatilite 30dk": None,
-        "Veri Güvenilirlik Puanı": None,
-        "İşlem Sayısı": len(trades)
+        "Veri Yaşı sn": None,
+        "Veri Güvenilirlik": None,
+        "İşlem Sayısı": record["session_trade_count"]
     }
 
     if not trades:
         return result
 
     prices = [x["price"] for x in trades]
-    sizes = [x["volume"] for x in trades]
     dollars = [x["dollar"] for x in trades]
 
     result["Son Fiyat"] = prices[-1]
 
-    # Günlük gözlenen işlem değeri
-    total_turnover = sum(dollars)
-
-    result["Günlük Gözlenen Dolar Hacmi"] = total_turnover
-
     # -----------------------------------------------------
-    # 4.1 İşlem yoğunluğu değişim hızı
+    # VERİ YAŞI
     # -----------------------------------------------------
 
-    last_60 = [
+    latest = record["last_trade_time"]
+
+    if latest is not None:
+
+        age = max(0, now - latest)
+
+        result["Veri Yaşı sn"] = round(age, 2)
+
+        # Bu bir tahmin başarı puanı değildir.
+        # Yalnızca tazelik ve örnek sayısı göstergesidir.
+
+        freshness = max(0, 100 - age * 5)
+
+        sample_score = min(
+            100,
+            len(trades) / 10
+        )
+
+        result["Veri Güvenilirlik"] = round(
+            freshness * 0.7 + sample_score * 0.3,
+            2
+        )
+
+    # -----------------------------------------------------
+    # 5.1 İŞLEM YOĞUNLUĞU
+    # -----------------------------------------------------
+
+    current = [
         x for x in trades
-        if now - x["timestamp"] <= 60
+        if 0 <= now - x["timestamp"] <= 60
     ]
 
-    previous_60 = [
+    previous = [
         x for x in trades
         if 60 < now - x["timestamp"] <= 120
     ]
 
-    current_count = len(last_60)
-    previous_count = len(previous_60)
+    current_count = len(current)
+    previous_count = len(previous)
 
-    result["İşlem Yoğunluğu"] = current_count
+    result["İşlem Yoğunluğu / 60sn"] = current_count
 
     if previous_count > 0:
 
@@ -413,30 +516,30 @@ def analyze_symbol(record):
         ) * 100
 
     # -----------------------------------------------------
-    # 4.2 İşlem büyüklüğü dağılımı
+    # 5.2 İŞLEM BÜYÜKLÜĞÜ DAĞILIMI
     # -----------------------------------------------------
 
-    if sizes:
+    if dollars:
 
-        dollar_sizes = sorted(dollars)
+        result["Medyan İşlem USD"] = statistics.median(dollars)
 
-        result["Medyan İşlem Büyüklüğü USD"] = (
-            statistics.median(dollar_sizes)
-        )
+        sorted_dollars = sorted(dollars)
 
-        p90_index = int((len(dollar_sizes) - 1) * 0.90)
+        p90_index = math.ceil(
+            0.90 * len(sorted_dollars)
+        ) - 1
 
-        result["P90 İşlem Büyüklüğü USD"] = (
-            dollar_sizes[p90_index]
-        )
+        result["P90 İşlem USD"] = sorted_dollars[
+            max(0, p90_index)
+        ]
 
     # -----------------------------------------------------
-    # 4.3 Fiyat etkisi katsayısı
+    # 5.3 FİYAT ETKİSİ
     # -----------------------------------------------------
 
     five_min = [
         x for x in trades
-        if now - x["timestamp"] <= 300
+        if 0 <= now - x["timestamp"] <= 300
     ]
 
     if len(five_min) >= 2:
@@ -444,7 +547,9 @@ def analyze_symbol(record):
         first = five_min[0]["price"]
         last = five_min[-1]["price"]
 
-        turnover = sum(x["dollar"] for x in five_min)
+        turnover = sum(
+            x["dollar"] for x in five_min
+        )
 
         if first > 0 and turnover > 0:
 
@@ -457,7 +562,7 @@ def analyze_symbol(record):
             )
 
     # -----------------------------------------------------
-    # 4.4 Hacim anomalisi
+    # 5.4 HACİM ANOMALİSİ
     # -----------------------------------------------------
 
     buckets = {}
@@ -466,18 +571,18 @@ def analyze_symbol(record):
 
         age = now - item["timestamp"]
 
-        if age > 1800:
+        if age < 0 or age > 1800:
             continue
 
         bucket = int(item["timestamp"] // 300)
 
-        buckets.setdefault(bucket, 0)
+        buckets.setdefault(bucket, 0.0)
 
         buckets[bucket] += item["dollar"]
 
     current_bucket = int(now // 300)
 
-    current_volume = buckets.get(current_bucket, 0)
+    current_volume = buckets.get(current_bucket, 0.0)
 
     previous_buckets = [
         value
@@ -496,12 +601,14 @@ def analyze_symbol(record):
             )
 
     # -----------------------------------------------------
-    # 4.5 Tick-rule işlem akışı dengesizliği
+    # 5.5 TICK-RULE AKIŞ DENGESİZLİĞİ
     # -----------------------------------------------------
 
     if five_min:
 
-        total = sum(x["dollar"] for x in five_min)
+        total = sum(
+            x["dollar"] for x in five_min
+        )
 
         signed = sum(
             x["dollar"] * x["direction"]
@@ -509,16 +616,15 @@ def analyze_symbol(record):
         )
 
         if total > 0:
-
             result["Akış Dengesizliği"] = signed / total
 
     # -----------------------------------------------------
-    # 4.6 Fiyat hareket verimliliği
+    # 5.6 FİYAT HAREKET VERİMLİLİĞİ
     # -----------------------------------------------------
 
     if len(five_min) >= 2:
 
-        changes = [
+        movements = [
             abs(
                 five_min[i]["price"]
                 - five_min[i - 1]["price"]
@@ -526,7 +632,7 @@ def analyze_symbol(record):
             for i in range(1, len(five_min))
         ]
 
-        total_movement = sum(changes)
+        total_movement = sum(movements)
 
         net_movement = abs(
             five_min[-1]["price"]
@@ -540,18 +646,20 @@ def analyze_symbol(record):
             )
 
     # -----------------------------------------------------
-    # 4.7 Gerçekleşen oynaklık
+    # 5.7 FARKLI ZAMAN PENCERELERİNDE OYNAKLIK
     # -----------------------------------------------------
 
-    for seconds, column in [
+    windows = [
         (60, "Volatilite 1dk"),
         (300, "Volatilite 5dk"),
         (1800, "Volatilite 30dk")
-    ]:
+    ]
+
+    for seconds, column in windows:
 
         window = [
             x for x in trades
-            if now - x["timestamp"] <= seconds
+            if 0 <= now - x["timestamp"] <= seconds
         ]
 
         returns = []
@@ -571,39 +679,14 @@ def analyze_symbol(record):
 
             result[column] = statistics.stdev(returns)
 
-    # -----------------------------------------------------
-    # 4.8 Veri güvenilirlik puanı
-    # -----------------------------------------------------
-
-    latest = record["last_trade_time"]
-
-    if latest:
-
-        age = max(0, now - latest)
-
-        freshness = max(
-            0,
-            100 - age * 10
-        )
-
-        sample_score = min(
-            100,
-            len(trades) / 10
-        )
-
-        result["Veri Güvenilirlik Puanı"] = round(
-            freshness * 0.7 + sample_score * 0.3,
-            2
-        )
-
     return result
 
 
 # =========================================================
-# 5. İSLAMİ UYGUNLUK ÖN TARAMASI
+# 6. İSLAMİ UYGUNLUK ÖN TARAMASI
 # =========================================================
 
-PROHIBITED_ACTIVITY_KEYWORDS = [
+PROHIBITED_KEYWORDS = [
     "tobacco",
     "alcohol",
     "gambling",
@@ -613,58 +696,77 @@ PROHIBITED_ACTIVITY_KEYWORDS = [
 ]
 
 
-def sharia_status(profile):
+def sharia_prescreen(profile):
 
     industry = str(
         profile.get("finnhubIndustry", "")
     ).lower()
 
     if not industry:
-        return "VERİ YETERSİZ"
+        return "SEKTÖR VERİSİ YOK"
 
-    for keyword in PROHIBITED_ACTIVITY_KEYWORDS:
+    if any(
+        keyword in industry
+        for keyword in PROHIBITED_KEYWORDS
+    ):
+        return "FAALİYET İNCELEMESİ GEREKLİ"
 
-        if keyword in industry:
-            return "FAALİYET İNCELEMESİ GEREKLİ"
-
-    # Sektör bilgisi tek başına helal kararı verdirmez
-    return "İSLAMİ UYGUNLUK DOĞRULANMADI"
+    return "ŞERİAT UYGUNLUĞU DOĞRULANMADI"
 
 
 # =========================================================
-# 6. PANEL
+# 7. API PANELİ
 # =========================================================
 
 st.sidebar.header("Finnhub API")
 
 api_key = st.sidebar.text_input(
     "Finnhub API Key",
-    type="password"
+    type="password",
+    help="API anahtarını yalnızca bu oturumda gir."
 )
 
 st.sidebar.caption(
-    "Anahtar yalnızca bu oturumda kullanılmak üzere girilir."
+    "API anahtarını GitHub koduna yazma."
 )
+
+st.sidebar.write("Takip edilecek hisse:", len(CANDIDATES))
 
 if "worker" not in st.session_state:
     st.session_state.worker = None
 
+if "profiles" not in st.session_state:
+    st.session_state.profiles = {}
+
+if "profile_errors" not in st.session_state:
+    st.session_state.profile_errors = []
+
 worker = st.session_state.worker
 
-start = st.sidebar.button(
-    "CANLI VERİYİ BAŞLAT",
-    use_container_width=True
-)
+start_col, stop_col = st.sidebar.columns(2)
 
-stop = st.sidebar.button(
-    "BAĞLANTIYI DURDUR",
-    use_container_width=True
-)
+with start_col:
+    start_clicked = st.button(
+        "BAŞLAT",
+        width="stretch"
+    )
 
-if start:
+with stop_col:
+    stop_clicked = st.button(
+        "DURDUR",
+        width="stretch"
+    )
 
-    if not api_key:
-        st.sidebar.error("API Key girilmedi.")
+
+# =========================================================
+# 8. BAŞLAT / DURDUR
+# =========================================================
+
+if start_clicked:
+
+    if not api_key.strip():
+
+        st.sidebar.error("API anahtarı girilmedi.")
 
     else:
 
@@ -672,58 +774,62 @@ if start:
             worker.stop()
 
         worker = FinnhubStream(
-            api_key,
+            api_key.strip(),
             CANDIDATES
         )
 
         st.session_state.worker = worker
 
-        # Piyasa değeri profillerini al
         profiles = {}
-        failures = []
+        errors = []
 
         progress = st.progress(0)
 
-        for index, symbol in enumerate(CANDIDATES):
+        with st.spinner("Şirket profilleri alınıyor..."):
 
-            try:
+            for index, symbol in enumerate(CANDIDATES):
 
-                profiles[symbol] = get_company_profile(
-                    symbol,
-                    api_key
+                try:
+
+                    profiles[symbol] = get_company_profile(
+                        symbol,
+                        api_key.strip()
+                    )
+
+                except Exception as exc:
+
+                    profiles[symbol] = {}
+
+                    errors.append(
+                        f"{symbol}: {str(exc)}"
+                    )
+
+                progress.progress(
+                    (index + 1) / len(CANDIDATES)
                 )
 
-            except Exception as exc:
-
-                profiles[symbol] = {}
-                failures.append(
-                    f"{symbol}: {exc}"
-                )
-
-            progress.progress(
-                (index + 1) / len(CANDIDATES)
-            )
-
-            time.sleep(1.05)
+                time.sleep(1.1)
 
         st.session_state.profiles = profiles
-        st.session_state.profile_errors = failures
+        st.session_state.profile_errors = errors
 
         worker.start()
 
         st.rerun()
 
-if stop:
+
+if stop_clicked:
 
     if worker:
         worker.stop()
 
     st.session_state.worker = None
+
     st.rerun()
 
 
 # =========================================================
-# 7. CANLI GÖSTERGE PANELİ
+# 9. CANLI PANEL
 # =========================================================
 
 worker = st.session_state.worker
@@ -736,14 +842,13 @@ if worker:
 
         st_autorefresh(
             interval=1000,
-            key="live_refresh"
+            key="market_refresh"
         )
 
     except ImportError:
 
         st.warning(
-            "Otomatik yenileme için "
-            "streamlit-autorefresh kurulmalıdır."
+            "Otomatik yenileme kütüphanesi bulunamadı."
         )
 
     with worker.lock:
@@ -753,97 +858,4 @@ if worker:
         messages = worker.received_messages
         trade_count = worker.received_trades
         reconnects = worker.reconnects
-
-    st.subheader("Bağlantı ve Veri Durumu")
-
-    st.write("Bağlantı:", status)
-
-    if error:
-        st.error(error)
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric("Mesaj Sayısı", messages)
-    c2.metric("İşlem Sayısı", trade_count)
-    c3.metric("Yeniden Bağlantı", reconnects)
-
-    records = worker.snapshot()
-
-    analysis = [
-        analyze_symbol(record)
-        for record in records
-    ]
-
-    df = pd.DataFrame(analysis)
-
-    st.subheader("Gerçek Zamanlı Matematiksel Ölçümler")
-
-    st.dataframe(
-        df,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    # =====================================================
-    # 8. ŞİRKET PİYASA DEĞERİ VE HACİM FİLTRESİ
-    # =====================================================
-
-    st.subheader("100 Milyar USD Filtreleri")
-
-    profiles = st.session_state.get(
-        "profiles", {}
-    )
-
-    now_ny = datetime.now(NY)
-
-    market_open = (
-        now_ny.weekday() < 5
-        and now_ny.strftime("%H:%M") >= "09:30"
-        and now_ny.strftime("%H:%M") < "16:00"
-    )
-
-    complete_day_possible = (
-        worker.started_before_open
-        and worker.market_date == now_ny.date()
-        and reconnects == 0
-        and worker.connected_at is not None
-        and worker.connected_at < (
-            datetime.combine(
-                now_ny.date(),
-                datetime.strptime("09:30", "%H:%M").time()
-            ).replace(tzinfo=NY).timestamp()
-        )
-    )
-
-    rows = []
-
-    for item in analysis:
-
-        symbol = item["Sembol"]
-        profile = profiles.get(symbol, {})
-
-        market_cap = profile.get("market_cap_usd")
-
-        turnover = item["Günlük Gözlenen Dolar Hacmi"]
-
-        cap_pass = (
-            market_cap is not None
-            and market_cap > MIN_MARKET_CAP
-        )
-
-        volume_observed = (
-            turnover is not None
-            and turnover >= MIN_DAILY_TURNOVER
-        )
-
-        if not cap_pass:
-            quantitative_status = "Piyasa değeri koşulu sağlanmadı"
-
-        elif not volume_observed:
-            quantitative_status = "Günlük hacim eşiği gözlenmedi"
-
-        elif not complete_day_possible:
-            quantitative_status = "Günlük veri kapsamı eksik"
-
-        else:
-            quantitative_status
+       
