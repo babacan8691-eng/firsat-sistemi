@@ -1,9 +1,10 @@
+
 import json
 import math
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime
 from urllib.parse import quote
 
 import numpy as np
@@ -11,6 +12,7 @@ import pandas as pd
 import requests
 import streamlit as st
 import websocket
+from streamlit_autorefresh import st_autorefresh
 
 
 # ============================================================
@@ -24,6 +26,9 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# Her 2 saniyede bir ekranı yenile.
+st_autorefresh(interval=2000, key="dashboard_refresh")
+
 SYMBOLS = [
     "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL",
     "GOOG", "META", "AVGO", "TSLA", "COST",
@@ -32,17 +37,15 @@ SYMBOLS = [
     "AMAT", "ISRG", "BKNG", "SBUX", "ADP",
 ]
 
-FINNHUB_PROFILE_URL = "https://finnhub.io/api/v1/stock/profile2"
-FINNHUB_WS_URL = "wss://ws.finnhub.io"
-
+PROFILE_URL = "https://finnhub.io/api/v1/stock/profile2"
+WS_URL = "wss://ws.finnhub.io"
 MARKET_CAP_LIMIT = 100_000_000_000
 TURNOVER_LIMIT = 100_000_000_000
-
-MAX_TRADES_PER_SYMBOL = 20000
+MAX_TRADES = 20000
 
 
 # ============================================================
-# 2. GÜVENLİ SAYISAL İŞLEMLER
+# 2. YARDIMCI FONKSİYONLAR
 # ============================================================
 
 def safe_float(value, default=np.nan):
@@ -78,42 +81,29 @@ def format_number(value, decimals=2):
 
 
 # ============================================================
-# 3. FINNHUB ŞİRKET PROFİLİ
+# 3. FINNHUB ŞİRKET PROFİLLERİ
 # ============================================================
 
 def get_company_profile(symbol, api_key):
     try:
         response = requests.get(
-            FINNHUB_PROFILE_URL,
-            params={
-                "symbol": symbol,
-                "token": api_key,
-            },
+            PROFILE_URL,
+            params={"symbol": symbol, "token": api_key},
             timeout=15,
         )
-
         response.raise_for_status()
         data = response.json()
 
         if not isinstance(data, dict) or not data:
-            return {
-                "symbol": symbol,
-                "name": "",
-                "industry": "",
-                "market_cap": np.nan,
-                "currency": "",
-                "exchange": "",
-                "status": "Profil verisi yok",
-            }
+            raise ValueError("Profil verisi boş.")
 
-        # Finnhub marketCapitalization değeri milyon USD cinsindendir.
-        market_cap_millions = safe_float(
+        cap_millions = safe_float(
             data.get("marketCapitalization")
         )
 
         market_cap = (
-            market_cap_millions * 1_000_000
-            if not pd.isna(market_cap_millions)
+            cap_millions * 1_000_000
+            if not pd.isna(cap_millions)
             else np.nan
         )
 
@@ -127,7 +117,7 @@ def get_company_profile(symbol, api_key):
             "status": "Profil alındı",
         }
 
-    except requests.RequestException as exc:
+    except Exception as exc:
         return {
             "symbol": symbol,
             "name": "",
@@ -135,17 +125,7 @@ def get_company_profile(symbol, api_key):
             "market_cap": np.nan,
             "currency": "",
             "exchange": "",
-            "status": f"HTTP hatası: {exc}",
-        }
-    except (ValueError, TypeError) as exc:
-        return {
-            "symbol": symbol,
-            "name": "",
-            "industry": "",
-            "market_cap": np.nan,
-            "currency": "",
-            "exchange": "",
-            "status": f"Veri hatası: {exc}",
+            "status": str(exc),
         }
 
 
@@ -160,7 +140,7 @@ def load_all_profiles(api_key):
 
 
 # ============================================================
-# 4. GERÇEK ZAMANLI FINNHUB WEBSOCKET
+# 4. FINNHUB WEBSOCKET SINIFI
 # ============================================================
 
 class FinnhubStream:
@@ -171,7 +151,7 @@ class FinnhubStream:
         self.stop_event = threading.Event()
 
         self.trades = defaultdict(
-            lambda: deque(maxlen=MAX_TRADES_PER_SYMBOL)
+            lambda: deque(maxlen=MAX_TRADES)
         )
 
         self.last_price = {}
@@ -196,7 +176,6 @@ class FinnhubStream:
             return
 
         self.stop_event.clear()
-
         self.thread = threading.Thread(
             target=self._run,
             daemon=True,
@@ -207,11 +186,11 @@ class FinnhubStream:
         self.stop_event.set()
 
         with self.lock:
-            ws = self.ws
+            current_ws = self.ws
 
-        if ws is not None:
+        if current_ws is not None:
             try:
-                ws.close()
+                current_ws.close()
             except Exception:
                 pass
 
@@ -237,18 +216,18 @@ class FinnhubStream:
 
             if payload.get("type") == "error":
                 with self.lock:
-                    self.last_error = str(payload.get("msg", payload))
+                    self.last_error = str(
+                        payload.get("msg", payload)
+                    )
                 return
 
             if payload.get("type") != "trade":
                 return
 
-            data = payload.get("data", [])
-
             with self.lock:
                 self.last_message_time = time.time()
 
-                for item in data:
+                for item in payload.get("data", []):
                     symbol = item.get("s")
 
                     if symbol not in SYMBOLS:
@@ -267,7 +246,7 @@ class FinnhubStream:
                     ):
                         continue
 
-                    timestamp = timestamp / 1000.0
+                    timestamp /= 1000.0
                     turnover = price * volume
 
                     previous = self.previous_price.get(symbol)
@@ -318,7 +297,7 @@ class FinnhubStream:
         while not self.stop_event.is_set():
             try:
                 token = quote(self.api_key, safe="")
-                url = f"{FINNHUB_WS_URL}?token={token}"
+                url = f"{WS_URL}?token={token}"
 
                 app = websocket.WebSocketApp(
                     url,
@@ -350,28 +329,37 @@ class FinnhubStream:
             if self.stop_event.is_set():
                 break
 
-            self.reconnect_count += 1
-            self.status = "Yeniden bağlanılıyor"
+            with self.lock:
+                self.reconnect_count += 1
+                self.status = "Yeniden bağlanılıyor"
 
             self.stop_event.wait(delay)
             delay = min(delay * 2, 30)
 
     def snapshot(self):
         with self.lock:
-            result = {}
+            symbols_data = {}
 
             for symbol in SYMBOLS:
-                result[symbol] = {
+                symbols_data[symbol] = {
                     "trades": list(self.trades[symbol]),
-                    "last_price": self.last_price.get(symbol, np.nan),
-                    "last_trade_time": self.last_trade_time.get(symbol),
-                    "session_turnover": self.session_turnover[symbol],
-                    "session_volume": self.session_volume[symbol],
+                    "last_price": self.last_price.get(
+                        symbol, np.nan
+                    ),
+                    "last_trade_time": self.last_trade_time.get(
+                        symbol
+                    ),
+                    "session_turnover": self.session_turnover[
+                        symbol
+                    ],
+                    "session_volume": self.session_volume[
+                        symbol
+                    ],
                     "trade_count": self.trade_counts[symbol],
                 }
 
             return {
-                "symbols": result,
+                "symbols": symbols_data,
                 "status": self.status,
                 "connected": self.connected,
                 "last_error": self.last_error,
@@ -385,12 +373,12 @@ class FinnhubStream:
 # ============================================================
 
 def calculate_metrics(trades):
-    empty = {
+    result = {
         "trade_intensity": np.nan,
         "intensity_change": np.nan,
         "median_trade_size": np.nan,
         "p90_trade_size": np.nan,
-        "price_impact_bps_per_million": np.nan,
+        "price_impact": np.nan,
         "volume_anomaly": np.nan,
         "flow_imbalance": np.nan,
         "price_efficiency": np.nan,
@@ -402,19 +390,22 @@ def calculate_metrics(trades):
     }
 
     if not trades:
-        return empty
+        return result
 
     df = pd.DataFrame(trades)
 
     if df.empty:
-        return empty
+        return result
 
     df = df.sort_values("timestamp").reset_index(drop=True)
 
     now = time.time()
-    latest = float(df["timestamp"].iloc[-1])
+    latest_time = float(df["timestamp"].iloc[-1])
 
-    fresh = max(0, now - latest)
+    result["freshness_seconds"] = max(
+        0.0, now - latest_time
+    )
+    result["sample_count"] = len(df)
 
     current_60 = df[df["timestamp"] >= now - 60]
     previous_60 = df[
@@ -425,27 +416,21 @@ def calculate_metrics(trades):
     current_count = len(current_60)
     previous_count = len(previous_60)
 
-    intensity_change = np.nan
+    result["trade_intensity"] = current_count
 
     if previous_count > 0:
-        intensity_change = (
+        result["intensity_change"] = (
             (current_count - previous_count)
             / previous_count
         ) * 100
 
     sizes = df["turnover"].dropna()
 
-    median_size = (
-        float(sizes.median()) if len(sizes) else np.nan
-    )
-
-    p90_size = (
-        float(sizes.quantile(0.90)) if len(sizes) else np.nan
-    )
-
-    # Fiyat etkisi: gözlenen pencere içindeki mutlak fiyat değişimi
-    # / işlem tutarı. Sonuç bps / 1 milyon USD olarak ifade edilir.
-    impact = np.nan
+    if len(sizes) > 0:
+        result["median_trade_size"] = float(sizes.median())
+        result["p90_trade_size"] = float(
+            sizes.quantile(0.90)
+        )
 
     if len(current_60) >= 2:
         first_price = float(current_60["price"].iloc[0])
@@ -456,50 +441,41 @@ def calculate_metrics(trades):
             move_bps = abs(
                 (last_price / first_price - 1) * 10000
             )
+            result["price_impact"] = (
+                move_bps / (turnover / 1_000_000)
+            )
 
-            impact = move_bps / (turnover / 1_000_000)
-
-    # Tamamlanmış 5 dakikalık pencereler karşılaştırılır.
-    volume_anomaly = np.nan
-    current_bucket_start = int(now // 300) * 300
-    completed_end = current_bucket_start
-
-    completed = df[df["timestamp"] < completed_end].copy()
+    # Tamamlanmış 5 dakikalık pencereler.
+    current_bucket = int(now // 300)
+    completed = df[
+        (df["timestamp"] // 300).astype(int) < current_bucket
+    ].copy()
 
     if not completed.empty:
         completed["bucket"] = (
             completed["timestamp"] // 300
         ).astype(int)
 
-        bucket_values = (
-            completed.groupby("bucket")["turnover"].sum()
-        )
+        bucket_values = completed.groupby(
+            "bucket"
+        )["turnover"].sum()
 
         if len(bucket_values) >= 3:
             latest_bucket = bucket_values.iloc[-1]
             baseline = bucket_values.iloc[:-1].tail(5).mean()
 
             if baseline > 0:
-                volume_anomaly = (
+                result["volume_anomaly"] = (
                     latest_bucket / baseline
                 ) * 100
-
-    # Tick-rule akış dengesi: yükselen ve düşen işlemlerin
-    # işlem adedi değil, hacim ağırlıklı farkı.
-    flow = np.nan
 
     total_volume = float(df["volume"].sum())
 
     if total_volume > 0:
-        flow = (
-            (
-                df["volume"] * df["direction"]
-            ).sum()
+        result["flow_imbalance"] = (
+            (df["volume"] * df["direction"]).sum()
             / total_volume
         ) * 100
-
-    # Fiyat hareketi verimliliği.
-    efficiency = np.nan
 
     prices = current_60["price"].astype(float).values
 
@@ -507,8 +483,9 @@ def calculate_metrics(trades):
         total_path = float(np.abs(np.diff(prices)).sum())
 
         if total_path > 0:
-            efficiency = (
-                abs(prices[-1] - prices[0]) / total_path
+            result["price_efficiency"] = (
+                abs(prices[-1] - prices[0])
+                / total_path
             ) * 100
 
     def realized_volatility(minutes):
@@ -516,29 +493,22 @@ def calculate_metrics(trades):
             df["timestamp"] >= now - minutes * 60
         ]
 
-        prices = window["price"].astype(float).values
+        prices_window = window["price"].astype(float).values
 
-        if len(prices) < 3:
+        if len(prices_window) < 3:
             return np.nan
 
-        returns = np.diff(np.log(prices))
-        return float(np.std(returns, ddof=1) * 10000)
+        returns = np.diff(np.log(prices_window))
 
-    return {
-        "trade_intensity": current_count,
-        "intensity_change": intensity_change,
-        "median_trade_size": median_size,
-        "p90_trade_size": p90_size,
-        "price_impact_bps_per_million": impact,
-        "volume_anomaly": volume_anomaly,
-        "flow_imbalance": flow,
-        "price_efficiency": efficiency,
-        "volatility_1m": realized_volatility(1),
-        "volatility_5m": realized_volatility(5),
-        "volatility_30m": realized_volatility(30),
-        "sample_count": len(df),
-        "freshness_seconds": fresh,
-    }
+        return float(
+            np.std(returns, ddof=1) * 10000
+        )
+
+    result["volatility_1m"] = realized_volatility(1)
+    result["volatility_5m"] = realized_volatility(5)
+    result["volatility_30m"] = realized_volatility(30)
+
+    return result
 
 
 # ============================================================
@@ -549,7 +519,6 @@ PROHIBITED_KEYWORDS = [
     "gambling",
     "casino",
     "tobacco",
-    "tobacco products",
     "alcohol",
     "distillers",
     "brewers",
@@ -578,13 +547,11 @@ def islamic_prescreen(industry):
 
     value = str(industry).lower()
 
-    for keyword in PROHIBITED_KEYWORDS:
-        if keyword in value:
-            return "SEKTÖR İÇİN İNCELEME GEREKİR"
+    if any(word in value for word in PROHIBITED_KEYWORDS):
+        return "SEKTÖR İÇİN İNCELEME GEREKİR"
 
-    for keyword in REVIEW_KEYWORDS:
-        if keyword in value:
-            return "FİNANSAL İNCELEME GEREKİR"
+    if any(word in value for word in REVIEW_KEYWORDS):
+        return "FİNANSAL İNCELEME GEREKİR"
 
     return "UYGUNLUK DOĞRULANMADI"
 
@@ -607,18 +574,18 @@ if "stream_started" not in st.session_state:
 
 
 # ============================================================
-# 8. BAŞLIK VE AÇIKLAMA
+# 8. BAŞLIK
 # ============================================================
 
 st.title("NASDAQ Quantitative Research Panel")
 
 st.caption(
-    "Finnhub verileriyle eğitim ve araştırma amaçlı nicel piyasa izleme."
+    "Finnhub verileriyle nicel piyasa araştırma ve izleme paneli."
 )
 
 st.warning(
-    "Bu panel yatırım tavsiyesi veya alım-satım sinyali üretmez. "
-    "Veri akışı, Finnhub hesabının erişim ve gecikme koşullarına bağlıdır."
+    "Bu uygulama yatırım tavsiyesi veya alım-satım sinyali üretmez. "
+    "Veri erişimi Finnhub hesabının yetkilerine bağlıdır."
 )
 
 
@@ -632,11 +599,11 @@ with st.sidebar:
     api_key_input = st.text_input(
         "Finnhub API anahtarı",
         type="password",
-        help="API anahtarını yalnızca Finnhub hesabından al.",
+        key="finnhub_api_input",
     )
 
     st.caption(
-        "API anahtarını GitHub koduna yazma veya herkese açık paylaşma."
+        "API anahtarını GitHub koduna yazma veya paylaşma."
     )
 
     if st.button(
@@ -647,11 +614,9 @@ with st.sidebar:
             st.error("Önce API anahtarını gir.")
         else:
             with st.spinner("Şirket profilleri alınıyor..."):
-                profiles = load_all_profiles(
+                st.session_state.profiles = load_all_profiles(
                     api_key_input.strip()
                 )
-
-                st.session_state.profiles = profiles
                 st.session_state.api_key = api_key_input.strip()
 
             st.success("Profil sorgusu tamamlandı.")
@@ -663,39 +628,41 @@ with st.sidebar:
         if not api_key_input.strip():
             st.error("Önce API anahtarını gir.")
         else:
-            if st.session_state.stream is not None:
-                st.session_state.stream.stop()
+            old_stream = st.session_state.stream
 
-            st.session_state.api_key = api_key_input.strip()
+            if old_stream is not None:
+                old_stream.stop()
 
-            stream = FinnhubStream(
-                st.session_state.api_key
+            new_stream = FinnhubStream(
+                api_key_input.strip()
             )
 
-            st.session_state.stream = stream
-            stream.start()
+            st.session_state.stream = new_stream
+            st.session_state.api_key = api_key_input.strip()
             st.session_state.stream_started = True
 
+            new_stream.start()
             st.success("Bağlantı başlatma isteği gönderildi.")
 
     if st.button(
         "Canlı veri bağlantısını durdur",
         width="stretch",
     ):
-        if st.session_state.stream is not None:
-            st.session_state.stream.stop()
+        current_stream = st.session_state.stream
+
+        if current_stream is not None:
+            current_stream.stop()
 
         st.session_state.stream_started = False
         st.info("Durdurma isteği gönderildi.")
 
     st.divider()
-
     st.subheader("Takip listesi")
     st.write(", ".join(SYMBOLS))
 
 
 # ============================================================
-# 10. PROFİL VERİLERİ
+# 10. ŞİRKET PROFİLLERİ
 # ============================================================
 
 profiles = st.session_state.profiles.copy()
@@ -710,7 +677,6 @@ if not profiles.empty:
     )
 
     profile_view = profiles.copy()
-
     profile_view["market_cap_display"] = (
         profile_view["market_cap"].apply(format_money)
     )
@@ -735,4 +701,44 @@ if not profiles.empty:
             ]
         ].rename(columns={
             "symbol": "Sembol",
-       
+            "name": "Şirket",
+            "industry": "Sektör",
+            "market_cap_display": "Piyasa değeri",
+            "market_cap_pass": "100 Mr USD üzeri",
+            "islamic_prescreen": "Sektör ön elemesi",
+            "status": "Profil durumu",
+        }),
+        width="stretch",
+        hide_index=True,
+    )
+else:
+    st.info(
+        "Şirket profilleri henüz yüklenmedi. "
+        "Sol menüden API anahtarını girip profil sorgusunu başlat."
+    )
+
+
+# ============================================================
+# 11. CANLI VERİ DURUMU
+# ============================================================
+
+st.divider()
+st.subheader("Canlı veri bağlantısı")
+
+stream = st.session_state.stream
+
+if stream is None:
+    st.info("Canlı veri bağlantısı henüz başlatılmadı.")
+
+else:
+    snapshot = stream.snapshot()
+
+    if snapshot["connected"]:
+        st.success("WebSocket bağlantısı açık.")
+    else:
+        st.warning(snapshot["status"])
+
+    status_cols = st.columns(3)
+
+    with status_cols[0]:
+        st.me
