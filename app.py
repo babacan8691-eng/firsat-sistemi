@@ -1,383 +1,371 @@
+
 import streamlit as st
-import sqlite3
+import requests
 import pandas as pd
-from datetime import date
+import sqlite3
+import json
+from datetime import datetime
+from urllib.parse import quote
+
+# --------------------------------------------------
+# UYGULAMA AYARLARI
+# --------------------------------------------------
 
 st.set_page_config(
-    page_title="Ürün Veri Araştırma Paneli",
+    page_title="Ürün Araştırma Paneli",
     page_icon="🔎",
     layout="wide"
 )
 
-# VERİTABANI
-conn = sqlite3.connect("panel.db", check_same_thread=False)
-cur = conn.cursor()
+API_URL = "https://world.openfoodfacts.org/cgi/search.pl"
 
-cur.executescript("""
-CREATE TABLE IF NOT EXISTS businesses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT,
-    country TEXT,
-    category TEXT,
-    url TEXT,
-    review_date TEXT,
-    notes TEXT
-);
+HEADERS = {
+    "User-Agent": "ProductResearchPrototype/1.0 (Streamlit research app)"
+}
 
-CREATE TABLE IF NOT EXISTS audits (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    business_id INTEGER,
-    product_name TEXT,
-    product_url TEXT,
-    description TEXT,
-    category TEXT,
-    image TEXT,
-    variants TEXT,
-    specifications TEXT,
-    issue TEXT,
-    evidence TEXT,
-    review_date TEXT
-);
+FIELDS = [
+    "code",
+    "product_name",
+    "brands",
+    "categories",
+    "countries",
+    "quantity",
+    "image_url",
+    "ingredients_text",
+    "nutrition_grade_fr",
+    "nutriscore_grade",
+    "completeness",
+    "last_modified_t"
+]
 
-CREATE TABLE IF NOT EXISTS reports (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    business_id INTEGER,
-    title TEXT,
-    description TEXT,
-    affected INTEGER,
-    severity TEXT,
-    evidence TEXT,
-    verification TEXT
-);
+# --------------------------------------------------
+# VERİ GEÇMİŞİ
+# --------------------------------------------------
 
-CREATE TABLE IF NOT EXISTS tracking (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    topic TEXT,
-    discovery TEXT,
-    audit TEXT,
-    report TEXT,
-    status TEXT,
-    missing TEXT,
-    review_date TEXT
-);
-""")
-conn.commit()
+if "history" not in st.session_state:
+    st.session_state.history = []
+
+if "results" not in st.session_state:
+    st.session_state.results = pd.DataFrame()
+
+# --------------------------------------------------
+# API ARAMA FONKSİYONU
+# --------------------------------------------------
+
+@st.cache_data(ttl=60, show_spinner=False)
+def search_products(keyword, limit):
+
+    params = {
+        "search_terms": keyword,
+        "search_simple": 1,
+        "action": "process",
+        "json": 1,
+        "page_size": limit,
+        "page": 1,
+        "fields": ",".join(FIELDS)
+    }
+
+    response = requests.get(
+        API_URL,
+        params=params,
+        headers=HEADERS,
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    if not isinstance(data, dict):
+        raise ValueError("API beklenmeyen bir yanıt döndürdü.")
+
+    products = data.get("products", [])
+
+    if not isinstance(products, list):
+        raise ValueError("Ürün verileri okunamadı.")
+
+    return data.get("count", 0), products
 
 
-def save(query, values):
-    cur.execute(query, values)
-    conn.commit()
+# --------------------------------------------------
+# VERİ ANALİZİ
+# --------------------------------------------------
+
+def analyze_products(products):
+
+    rows = []
+
+    for product in products:
+
+        rows.append({
+            "Barkod": product.get("code", ""),
+            "Ürün": product.get("product_name", ""),
+            "Marka": product.get("brands", ""),
+            "Kategori": product.get("categories", ""),
+            "Ülkeler": product.get("countries", ""),
+            "Miktar": product.get("quantity", ""),
+            "İçindekiler": product.get("ingredients_text", ""),
+            "Nutri-Score": (
+                product.get("nutriscore_grade")
+                or product.get("nutrition_grade_fr", "")
+            ),
+            "Veri Tamlığı": product.get("completeness", None),
+            "Son Güncelleme": product.get("last_modified_t", ""),
+            "Ürün Görseli": product.get("image_url", "")
+        })
+
+    df = pd.DataFrame(rows)
+
+    if df.empty:
+        return df
+
+    df["Barkod"] = df["Barkod"].fillna("").astype(str)
+
+    df["Eksik Alan Sayısı"] = df[
+        ["Ürün", "Marka", "Kategori", "Ülkeler", "Miktar"]
+    ].apply(
+        lambda row: sum(
+            1 for value in row
+            if pd.isna(value) or str(value).strip() == ""
+        ),
+        axis=1
+    )
+
+    df["Veri Durumu"] = df["Eksik Alan Sayısı"].apply(
+        lambda count: "Tam" if count == 0 else "Eksik"
+    )
+
+    df["Tekrar"] = df.duplicated(
+        subset=["Barkod"],
+        keep=False
+    ) & (df["Barkod"] != "")
+
+    return df
 
 
-def read(query):
-    return pd.read_sql_query(query, conn)
+# --------------------------------------------------
+# BAŞLIK
+# --------------------------------------------------
 
+st.title("🔎 Küresel Ürün Araştırma Paneli")
 
-# YAN MENÜ
-st.sidebar.title("🔎 Araştırma Paneli")
-
-page = st.sidebar.radio(
-    "Ana Menü",
-    [
-        "Genel Bakış",
-        "1 - İşletme Keşfi",
-        "2 - Ürün Denetimi",
-        "3 - Sorun Raporları",
-        "4 - Araştırma Takibi"
-    ]
+st.write(
+    "Açık ürün kataloğundan veri toplama, "
+    "ürün bilgilerini inceleme ve veri kalitesi analizi."
 )
 
-st.sidebar.divider()
-st.sidebar.caption("Ürün Veri Araştırma Sistemi v1.0")
+st.caption(
+    "Veri kaynağı: Open Food Facts | "
+    "Bu prototip genel internet taraması yapmaz."
+)
+
+st.divider()
+
+# --------------------------------------------------
+# ARAMA ALANI
+# --------------------------------------------------
+
+st.subheader("1. Ürün araştırması")
+
+col1, col2 = st.columns([3, 1])
+
+with col1:
+    keyword = st.text_input(
+        "Ürün veya kategori adı",
+        placeholder="Örnek: chocolate, coffee, milk"
+    )
+
+with col2:
+    limit = st.selectbox(
+        "Sonuç sayısı",
+        [20, 50, 100],
+        index=0
+    )
+
+search_button = st.button(
+    "Ürünleri otomatik araştır",
+    type="primary",
+    use_container_width=True
+)
+
+if search_button:
+
+    if not keyword.strip():
+        st.warning("Önce bir ürün veya kategori yaz.")
+    else:
+
+        try:
+            with st.spinner("Açık ürün kataloğu taranıyor..."):
+
+                total, products = search_products(
+                    keyword.strip(),
+                    limit
+                )
+
+                df = analyze_products(products)
+
+                st.session_state.results = df
+
+                st.session_state.history.insert(
+                    0,
+                    {
+                        "Tarih": datetime.now().strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        ),
+                        "Arama": keyword.strip(),
+                        "Bulunan toplam kayıt": total,
+                        "Getirilen kayıt": len(df)
+                    }
+                )
+
+            st.success("Araştırma tamamlandı.")
+
+        except requests.exceptions.Timeout:
+            st.error("Kaynak sunucu zaman aşımına uğradı.")
+
+        except requests.exceptions.HTTPError as error:
+            st.error(f"API HTTP hatası: {error}")
+
+        except requests.exceptions.RequestException as error:
+            st.error(f"Bağlantı hatası: {error}")
+
+        except (ValueError, json.JSONDecodeError) as error:
+            st.error(f"Veri okuma hatası: {error}")
+
+        except Exception as error:
+            st.error(f"Beklenmeyen hata: {error}")
 
 
-# GENEL BAKIŞ
-if page == "Genel Bakış":
+# --------------------------------------------------
+# SONUÇLAR
+# --------------------------------------------------
 
-    st.title("🔎 Ürün Veri Araştırma Paneli")
-    st.write("İşletme keşfi ve ürün kataloğu analiz sistemi.")
+df = st.session_state.results
 
-    businesses = read("SELECT * FROM businesses")
-    audits = read("SELECT * FROM audits")
-    reports = read("SELECT * FROM reports")
-    tracking = read("SELECT * FROM tracking")
+if not df.empty:
+
+    st.divider()
+    st.subheader("2. Araştırma sonuçları")
+
+    total_records = len(df)
+
+    missing_records = int(
+        (df["Eksik Alan Sayısı"] > 0).sum()
+    )
+
+    duplicate_records = int(
+        df["Tekrar"].sum()
+    )
+
+    complete_records = total_records - missing_records
 
     c1, c2, c3, c4 = st.columns(4)
 
-    c1.metric("İşletmeler", len(businesses))
-    c2.metric("Ürün Denetimleri", len(audits))
-    c3.metric("Sorun Raporları", len(reports))
-    c4.metric("Araştırmalar", len(tracking))
+    c1.metric("Bulunan ürün", total_records)
+    c2.metric("Eksiksiz kayıt", complete_records)
+    c3.metric("Eksik kayıt", missing_records)
+    c4.metric("Tekrarlı kayıt", duplicate_records)
+
+    st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # --------------------------------------------------
+    # VERİ KALİTESİ
+    # --------------------------------------------------
 
     st.divider()
+    st.subheader("3. Veri kalitesi analizi")
 
-    st.subheader("Son eklenen işletmeler")
-    st.dataframe(businesses, use_container_width=True)
+    missing_fields = [
+        "Ürün",
+        "Marka",
+        "Kategori",
+        "Ülkeler",
+        "Miktar"
+    ]
 
-    st.subheader("Son ürün denetimleri")
-    st.dataframe(audits, use_container_width=True)
+    quality_rows = []
 
+    for field in missing_fields:
 
-# 1 - İŞLETME KEŞFİ
-elif page == "1 - İşletme Keşfi":
-
-    st.title("1 - İşletme Keşfi")
-    st.write("Araştırılacak işletmeleri kaydet.")
-
-    with st.form("business_form"):
-
-        name = st.text_input("İşletme / Marka adı")
-        country = st.text_input("Ülke")
-        category = st.text_input("Ürün kategorisi")
-        url = st.text_input("Katalog veya mağaza bağlantısı")
-        review_date = st.date_input("İnceleme tarihi")
-        notes = st.text_area("Araştırma notları")
-
-        submitted = st.form_submit_button("İşletmeyi Kaydet")
-
-        if submitted:
-            if name.strip():
-                save(
-                    """INSERT INTO businesses
-                    (name,country,category,url,review_date,notes)
-                    VALUES (?,?,?,?,?,?)""",
-                    (
-                        name, country, category, url,
-                        str(review_date), notes
-                    )
-                )
-                st.success("İşletme kaydedildi.")
-            else:
-                st.error("İşletme adı gerekli.")
-
-    st.divider()
-    st.subheader("Kayıtlı işletmeler")
-    st.dataframe(read("SELECT * FROM businesses"), use_container_width=True)
-
-
-# 2 - ÜRÜN DENETİMİ
-elif page == "2 - Ürün Denetimi":
-
-    st.title("2 - Ürün Kataloğu Denetimi")
-
-    businesses = read("SELECT id,name FROM businesses")
-
-    if businesses.empty:
-        st.warning("Önce işletme eklemelisin.")
-
-    else:
-
-        business_options = {
-            f"{row['name']} - #{row['id']}": row["id"]
-            for _, row in businesses.iterrows()
-        }
-
-        with st.form("audit_form"):
-
-            selected = st.selectbox(
-                "İşletme",
-                list(business_options.keys())
-            )
-
-            product_name = st.text_input("Ürün adı")
-            product_url = st.text_input("Ürün bağlantısı")
-
-            st.subheader("Ürün bilgi kontrolü")
-
-            description = st.selectbox(
-                "Ürün açıklaması",
-                ["Evet", "Hayır", "Belirsiz"]
-            )
-
-            category = st.selectbox(
-                "Kategori bilgisi",
-                ["Evet", "Hayır", "Belirsiz"]
-            )
-
-            image = st.selectbox(
-                "Ürün görseli",
-                ["Evet", "Hayır", "Belirsiz"]
-            )
-
-            variants = st.selectbox(
-                "Varyant bilgisi",
-                ["Evet", "Hayır", "Belirsiz"]
-            )
-
-            specifications = st.selectbox(
-                "Teknik özellikler",
-                ["Evet", "Hayır", "Belirsiz"]
-            )
-
-            issue = st.text_area("Gözlenen sorun")
-            evidence = st.text_input("Kanıt bağlantısı")
-            review_date = st.date_input("Denetim tarihi")
-
-            submitted = st.form_submit_button("Denetimi Kaydet")
-
-            if submitted:
-                save(
-                    """INSERT INTO audits
-                    (business_id,product_name,product_url,
-                    description,category,image,variants,
-                    specifications,issue,evidence,review_date)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        business_options[selected],
-                        product_name,
-                        product_url,
-                        description,
-                        category,
-                        image,
-                        variants,
-                        specifications,
-                        issue,
-                        evidence,
-                        str(review_date)
-                    )
-                )
-
-                st.success("Ürün denetimi kaydedildi.")
-
-    st.divider()
-    st.subheader("Denetim kayıtları")
-    st.dataframe(read("SELECT * FROM audits"), use_container_width=True)
-
-
-# 3 - SORUN RAPORLARI
-elif page == "3 - Sorun Raporları":
-
-    st.title("3 - Sorun ve İhtiyaç Raporları")
-
-    businesses = read("SELECT id,name FROM businesses")
-
-    if businesses.empty:
-        st.warning("Önce işletme eklemelisin.")
-
-    else:
-
-        business_options = {
-            f"{row['name']} - #{row['id']}": row["id"]
-            for _, row in businesses.iterrows()
-        }
-
-        with st.form("report_form"):
-
-            selected = st.selectbox(
-                "İşletme",
-                list(business_options.keys())
-            )
-
-            title = st.text_input("Sorun başlığı")
-            description = st.text_area("Sorunun açıklaması")
-
-            affected = st.number_input(
-                "Etkilenen ürün sayısı",
-                min_value=0,
-                step=1
-            )
-
-            severity = st.selectbox(
-                "Önem seviyesi",
-                ["Belirlenemedi", "Düşük", "Orta", "Yüksek"]
-            )
-
-            evidence = st.text_input("Kanıt bağlantısı")
-
-            verification = st.selectbox(
-                "Doğrulama",
-                ["İncelenecek", "Doğrulandı", "Doğrulanamadı"]
-            )
-
-            submitted = st.form_submit_button("Raporu Kaydet")
-
-            if submitted:
-                if title.strip():
-                    save(
-                        """INSERT INTO reports
-                        (business_id,title,description,affected,
-                        severity,evidence,verification)
-                        VALUES (?,?,?,?,?,?,?)""",
-                        (
-                            business_options[selected],
-                            title,
-                            description,
-                            affected,
-                            severity,
-                            evidence,
-                            verification
-                        )
-                    )
-
-                    st.success("Rapor kaydedildi.")
-                else:
-                    st.error("Sorun başlığı gerekli.")
-
-    st.divider()
-    st.subheader("Kayıtlı raporlar")
-    st.dataframe(read("SELECT * FROM reports"), use_container_width=True)
-
-
-# 4 - ARAŞTIRMA TAKİBİ
-elif page == "4 - Araştırma Takibi":
-
-    st.title("4 - Araştırma ve İlerleme Takibi")
-
-    with st.form("tracking_form"):
-
-        topic = st.text_input("Araştırma konusu")
-
-        discovery = st.selectbox(
-            "İşletme keşfi",
-            ["Başlanmadı", "Devam ediyor", "Tamamlandı"]
+        count = int(
+            df[field].fillna("").astype(str).str.strip().eq("").sum()
         )
 
-        audit = st.selectbox(
-            "Ürün denetimi",
-            ["Başlanmadı", "Devam ediyor", "Tamamlandı"]
-        )
+        quality_rows.append({
+            "Alan": field,
+            "Eksik kayıt": count,
+            "Eksiklik oranı (%)": round(
+                count / total_records * 100, 2
+            )
+        })
 
-        report = st.selectbox(
-            "Rapor hazırlığı",
-            ["Başlanmadı", "Devam ediyor", "Tamamlandı"]
-        )
+    quality_df = pd.DataFrame(quality_rows)
 
-        status = st.selectbox(
-            "Genel durum",
-            ["Başlanmadı", "Devam ediyor", "Beklemede", "Tamamlandı"]
-        )
+    st.dataframe(
+        quality_df,
+        use_container_width=True,
+        hide_index=True
+    )
 
-        missing = st.text_input("Eksik kalan adım")
-        review_date = st.date_input("Son kontrol tarihi")
+    st.caption(
+        "Eksiklik analizi yalnızca seçilen beş temel alana göre yapılır."
+    )
 
-        submitted = st.form_submit_button("Araştırmayı Kaydet")
-
-        if submitted:
-            if topic.strip():
-                save(
-                    """INSERT INTO tracking
-                    (topic,discovery,audit,report,status,missing,review_date)
-                    VALUES (?,?,?,?,?,?,?)""",
-                    (
-                        topic,
-                        discovery,
-                        audit,
-                        report,
-                        status,
-                        missing,
-                        str(review_date)
-                    )
-                )
-
-                st.success("Araştırma kaydedildi.")
-            else:
-                st.error("Araştırma konusu gerekli.")
+    # --------------------------------------------------
+    # RAPOR
+    # --------------------------------------------------
 
     st.divider()
-    st.subheader("Araştırma kayıtları")
-    st.dataframe(read("SELECT * FROM tracking"), use_container_width=True)
+    st.subheader("4. Rapor oluştur")
 
+    csv_data = df.to_csv(
+        index=False,
+        encoding="utf-8-sig"
+    )
 
-st.sidebar.divider()
-st.sidebar.caption("Bu sürüm otomatik web taraması yapmaz. Veriler manuel girilir.")
-                        
+    st.download_button(
+        "Araştırma sonuçlarını CSV olarak indir",
+        data=csv_data,
+        file_name="urun_arastirma_raporu.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+# --------------------------------------------------
+# ARAŞTIRMA GEÇMİŞİ
+# --------------------------------------------------
+
+st.divider()
+st.subheader("5. Araştırma geçmişi")
+
+if st.session_state.history:
+
+    history_df = pd.DataFrame(
+        st.session_state.history
+    )
+
+    st.dataframe(
+        history_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+else:
+    st.info("Henüz araştırma geçmişi bulunmuyor.")
+
+# --------------------------------------------------
+# BİLGİ
+# --------------------------------------------------
+
+st.divider()
+
+st.caption(
+    "Prototip sürüm 1.0 | "
+    "Veriler Open Food Facts üzerinden alınır. "
+    "Sonuçların eksiksiz veya güncel olduğu garanti edilmez. "
+    "Araştırma geçmişi bu oturumla sınırlıdır."
+    )
