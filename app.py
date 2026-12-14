@@ -155,7 +155,7 @@ tab_trade, tab_tariff, tab_compliance, tab_logistics, tab_buyer, tab_fair, tab_n
 ])
 
 # =========================================================
-# TAB 1 — TİCARET VERİSİ (mevcut akış)
+# TAB 1 — TİCARET VERİSİ
 # =========================================================
 with tab_trade:
     st.info(
@@ -195,20 +195,30 @@ with tab_trade:
         completed = 0
 
         for year in years:
+            # 1. Irak toplam ithalatı
             try:
                 status.write(f"{year}: Irak toplam ithalatı alınıyor...")
                 df_import = get_trade_data(IRAQ_CODE, year, hs_code, "M", WORLD_CODE)
+                import_value = safe_sum(df_import, "primaryValue")
+                import_weight = safe_sum(df_import, "netWgt")
                 import_results.append({
                     "Yıl": year,
-                    "İthalat değeri (USD)": safe_sum(df_import, "primaryValue"),
-                    "Net ağırlık (kg)": safe_sum(df_import, "netWgt"),
-                    "Veri durumu": "Veri mevcut" if safe_sum(df_import, "primaryValue") is not None else "Veri yok"
+                    "İthalat değeri (USD)": import_value,
+                    "Net ağırlık (kg)": import_weight,
+                    "Veri durumu": "Veri mevcut" if import_value is not None else "Veri yok"
                 })
             except Exception as error:
                 errors.append(f"{year} Irak ithalatı: {error}")
+                import_results.append({
+                    "Yıl": year,
+                    "İthalat değeri (USD)": None,
+                    "Net ağırlık (kg)": None,
+                    "Veri durumu": "Veri yok"
+                })
             completed += 1
             progress.progress(completed / total_steps)
 
+            # 2. Rakip tedarikçi ülkeler
             try:
                 status.write(f"{year}: Rakip tedarikçi ülkeler alınıyor...")
                 df_competitors = get_trade_data(IRAQ_CODE, year, hs_code, "M")
@@ -223,25 +233,42 @@ with tab_trade:
             completed += 1
             progress.progress(completed / total_steps)
 
+            # 3. Türkiye'nin Irak'a ihracatı
             try:
                 status.write(f"{year}: Türkiye ihracatı alınıyor...")
                 df_turkey = get_trade_data(TURKEY_CODE, year, hs_code, "X", IRAQ_CODE)
+                turkey_value = safe_sum(df_turkey, "primaryValue")
+                turkey_weight = safe_sum(df_turkey, "netWgt")
                 turkey_results.append({
                     "Yıl": year,
-                    "Türkiye ihracatı (USD)": safe_sum(df_turkey, "primaryValue"),
-                    "Net ağırlık (kg)": safe_sum(df_turkey, "netWgt"),
-                    "Veri durumu": "Veri mevcut" if safe_sum(df_turkey, "primaryValue") is not None else "Veri yok"
+                    "Türkiye ihracatı (USD)": turkey_value,
+                    "Net ağırlık (kg)": turkey_weight,
+                    "Veri durumu": "Veri mevcut" if turkey_value is not None else "Veri yok"
                 })
             except Exception as error:
                 errors.append(f"{year} Türkiye ihracatı: {error}")
+                turkey_results.append({
+                    "Yıl": year,
+                    "Türkiye ihracatı (USD)": None,
+                    "Net ağırlık (kg)": None,
+                    "Veri durumu": "Veri yok"
+                })
             completed += 1
             progress.progress(completed / total_steps)
 
         status.success("Araştırma sorguları tamamlandı.")
         progress.progress(1.0)
 
-        st.session_state["imports_df"] = pd.DataFrame(import_results)
-        st.session_state["turkey_df"] = pd.DataFrame(turkey_results)
+        # Sütunların her zaman var olmasını sağla
+        imports_df = pd.DataFrame(import_results, columns=[
+            "Yıl", "İthalat değeri (USD)", "Net ağırlık (kg)", "Veri durumu"
+        ])
+        turkey_df = pd.DataFrame(turkey_results, columns=[
+            "Yıl", "Türkiye ihracatı (USD)", "Net ağırlık (kg)", "Veri durumu"
+        ])
+
+        st.session_state["imports_df"] = imports_df
+        st.session_state["turkey_df"] = turkey_df
         st.session_state["competitors_df"] = (
             pd.concat(competitor_results, ignore_index=True)
             if competitor_results else pd.DataFrame()
@@ -535,4 +562,4 @@ with tab_report:
     st.caption(
         "Fırsat Sistemi | Araştırma ve karar destek aracıdır. "
         "Ticari başarı, kârlılık veya arz açığı garantisi vermez."
-    )
+        )
