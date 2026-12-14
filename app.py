@@ -320,9 +320,7 @@ with tab_trade:
         if errors:
             with st.expander("Veri erişim uyarıları"):
                 for item in errors:
-                    st.write("• " + str(item))
-
-# =========================================================
+                    st.write("• " + str(item)) # =========================================================
 # TAB 2 — GÜMRÜK & VERGİ
 # =========================================================
 with tab_tariff:
@@ -471,4 +469,70 @@ with tab_niche:
     st.header("Niş ürün adayları ve kanıt durumu")
     st.write(
         "Bir ürünü 'fırsat' olarak işaretlemek için ticaret verisi, alıcı görüşmesi ve "
-        "rekabet analizinin bi
+        "rekabet analizinin birlikte bulunması gerekir. Bu tablo aday listesidir."
+    )
+    st.markdown(
+        "**Kanıt seviyeleri:** Fikir → Masa başı veri → Alıcı görüşmesi → "
+        "Numune/teklif → Deneme siparişi"
+    )
+    editable_table("niche_rows", list(st.session_state["niche_rows"].columns),
+                   "niche_editor")
+
+# =========================================================
+# TAB 8 — RAPOR & DIŞA AKTARMA
+# =========================================================
+with tab_report:
+    st.header("Araştırma raporu ve dışa aktarma")
+    st.write("Tüm modüllerde doğruladığınız kayıtları tek pakette indirin.")
+
+    summary_rows = []
+    for label, key in [
+        ("Gümrük & Vergi", "tariff_rows"),
+        ("Uygunluk", "compliance_rows"),
+        ("Lojistik", "logistics_rows"),
+        ("Fuar", "fair_rows"),
+        ("Niş Ürün", "niche_rows")
+    ]:
+        frame = st.session_state.get(key)
+        count = 0 if frame is None else len(frame)
+        summary_rows.append({"Modül": label, "Kayıt sayısı": count})
+
+    buyer_count = len(st.session_state.get("buyer_notes", []))
+    summary_rows.append({"Modül": "Alıcı notları", "Kayıt sayısı": buyer_count})
+
+    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True)
+
+    trade_files = {}
+    if "imports_df" in st.session_state:
+        hs = st.session_state.get("research_hs", "x")
+        trade_files[f"irak_ithalat_HS_{hs}.csv"] = st.session_state["imports_df"]
+        trade_files[f"turkiye_irak_ihracat_HS_{hs}.csv"] = st.session_state["turkey_df"]
+        trade_files[f"tedarikci_ulke_ham_veri_HS_{hs}.csv"] = st.session_state.get("competitors_df")
+
+    all_files = {
+        **trade_files,
+        "gumruk_vergi.csv": st.session_state["tariff_rows"],
+        "uygunluk.csv": st.session_state["compliance_rows"],
+        "lojistik.csv": st.session_state["logistics_rows"],
+        "fuarlar.csv": st.session_state["fair_rows"],
+        "nis_urunler.csv": st.session_state["niche_rows"],
+        "alici_notlari.csv": pd.DataFrame(st.session_state["buyer_notes"])
+    }
+    zip_download(all_files)
+
+    st.divider()
+    st.header("Veri kaynakları")
+    st.markdown("""
+- [UN Comtrade](https://comtradeplus.un.org/)
+- [UN Comtrade API belgeleri](https://comtrade.un.org/en/api-docs)
+- [ITC Trade Map](https://www.trademap.org/)
+- [World Bank WITS](https://wits.worldbank.org/)
+- [Irak Merkez İstatistik Kurumu](https://cosit.gov.iq/)
+- [Irak Gümrük Genel Otoritesi](https://www.customs.gov.iq/)
+- [COSQC — Irak Standartlar ve Kalite Kontrol Kurumu](https://cosqc.gov.iq/)
+- [Erbil Ticaret ve Sanayi Odası](https://www.erbilchamber.org/)
+""")
+    st.caption(
+        "Fırsat Sistemi | Araştırma ve karar destek aracıdır. "
+        "Ticari başarı, kârlılık veya arz açığı garantisi vermez."
+    )
