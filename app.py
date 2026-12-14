@@ -1,5 +1,5 @@
 # app.py
-# Fırsat Sistemi | Irak Niş Ürün ve KOBİ Odaklı Araştırma + Otomatik Alıcı Radarı
+# Fırsat Sistemi | Irak Niş Ürün ve KOBİ Odaklı Araştırma + Akıllı Alıcı Radarı
 
 import streamlit as st
 import pandas as pd
@@ -60,6 +60,21 @@ def editable_table(state_key, cols, editor_key):
     return ed
 
 # =========================================================
+# AKILLI EŞLEŞTİRME MOTORU
+# =========================================================
+
+def check_match(text):
+    """Gelen metni (RFQ başlığı) niş ürün anahtar kelimeleriyle karşılaştırır."""
+    if not text: return None
+    text_lower = str(text).lower()
+    
+    for p in NICHE_PRODUCTS:
+        for kw in p.get("keywords", []):
+            if kw in text_lower:
+                return p["Ürün"]
+    return None
+
+# =========================================================
 # OTAMATİK ALICI RADARI (APIFY) FONKSİYONLARI
 # =========================================================
 
@@ -93,14 +108,22 @@ def fetch_mena_tenders(token, country="Iraq"):
 # VERİ TANIMLARI VE BAŞLANGIÇ DURUMU
 # =========================================================
 
+# Eşleştirme için İngilizce anahtar kelimeler eklendi
 NICHE_PRODUCTS = [
-    {"Ürün": "İşlemeli Kumaş ve Motifler", "HS": "581092", "Gerekçe": "Hafif, yüksek katma değer; küçük partilerle satış.", "Kanıt": "Irak ithalatı 41,1M$; konfeksiyon üreticileri alıcı.", "Rakip": "Çin, Türkiye"},
-    {"Ürün": "Kadın Çorabı (Modesty Odaklı)", "HS": "6115", "Gerekçe": "Pazarın %85-95'i ithal; özel etiketli ürünlerde boşluk.", "Kanıt": "Çin %83, Türkiye %9 pay.", "Rakip": "Çin, İran"},
-    {"Ürün": "Şal, Eşarp ve Örgü Tekstiller", "HS": "6117", "Gerekçe": "Türkiye %9,4 ile ikinci. Hacim küçük, değer yüksek.", "Kanıt": "Dijital ticaret perakendenin %5-12'si.", "Rakip": "Çin"},
-    {"Ürün": "Kapitone Tekstil Ürünleri", "HS": "5810", "Gerekçe": "Türkiye en büyük tedarikçi. Mobilya/otel yatırımları.", "Kanıt": "Erbil/Bağdat'ta inşaat yoğun.", "Rakip": "Çin"},
-    {"Ürün": "Ambalajlı Şekerleme", "HS": "170490", "Gerekçe": "Ramazan/bayram dönemlerinde kutulu seriler.", "Kanıt": "Gıdada PSI zorunlu, etiketleme kuralları net.", "Rakip": "İran, BAE"},
-    {"Ürün": "İşlenmiş Doğal Taş", "HS": "6802", "Gerekçe": "Türkiye ithalatın %70'i. Küçük projelere satış.", "Kanıt": "Küçük müteahhitler yönlendiriyor.", "Rakip": "İtalya, Çin"},
-    {"Ürün": "Mobilya Aksesuarları", "HS": "940399", "Gerekçe": "Düşük hacim, yüksek çeşitlilik.", "Kanıt": "Erbil'de mobilya Türk markalarından.", "Rakip": "Çin, İran"}
+    {"Ürün": "İşlemeli Kumaş ve Motifler", "HS": "581092", "Gerekçe": "Hafif, yüksek katma değer.", "Kanıt": "Irak ithalatı 41,1M$.", "Rakip": "Çin, TR", 
+     "keywords": ["embroidered", "embroidery", "fabric", "lace", "textile", "motif"]},
+    {"Ürün": "Kadın Çorabı (Modesty Odaklı)", "HS": "6115", "Gerekçe": "Pazarın %85-95'i ithal.", "Kanıt": "Çin %83, TR %9 pay.", "Rakip": "Çin, İran",
+     "keywords": ["sock", "stocking", "hosiery", "tights", "legwear"]},
+    {"Ürün": "Şal, Eşarp ve Örgü Tekstiller", "HS": "6117", "Gerekçe": "Hacim küçük, değer yüksek.", "Kanıt": "Dijital ticaret büyüyor.", "Rakip": "Çin",
+     "keywords": ["scarf", "shawl", "hijab", "knitted", "wrap"]},
+    {"Ürün": "Kapitone Tekstil Ürünleri", "HS": "5810", "Gerekçe": "Mobilya/otel yatırımları.", "Kanıt": "Erbil/Bağdat'ta inşaat yoğun.", "Rakip": "Çin",
+     "keywords": ["quilted", "quilt", "bedding", "mattress", "textile"]},
+    {"Ürün": "Ambalajlı Şekerleme", "HS": "170490", "Gerekçe": "Ramazan/bayram dönemleri.", "Kanıt": "Gıdada PSI zorunlu.", "Rakip": "İran, BAE",
+     "keywords": ["candy", "sweet", "chocolate", "confectionery", "sugar", "snack"]},
+    {"Ürün": "İşlenmiş Doğal Taş", "HS": "6802", "Gerekçe": "Küçük projelere satış.", "Kanıt": "Küçük müteahhitler yönlendiriyor.", "Rakip": "İtalya, Çin",
+     "keywords": ["stone", "marble", "granite", "travertine", "tile"]},
+    {"Ürün": "Mobilya Aksesuarları", "HS": "940399", "Gerekçe": "Düşük hacim, yüksek çeşitlilik.", "Kanıt": "Erbil'de mobilya TR markalarından.", "Rakip": "Çin, İran",
+     "keywords": ["furniture", "accessory", "accessories", "knob", "handle", "fitting"]}
 ]
 
 def init_state():
@@ -119,12 +142,12 @@ init_state()
 # ARAYÜZ BAŞLIĞI
 # =========================================================
 st.title("🎯 IRAQ NICHE MARKET RESEARCH")
-st.subheader("KOBİ Odaklı Niş Ürün ve Otomatik Alıcı Araştırma Sistemi")
-st.caption("Ticaret verisi UN Comtrade'den canlı çekilir. Alıcı Radarı anlık talepleri tarar. Kayıtlar sizin doğrulamanıza dayanır.")
+st.subheader("KOBİ Odaklı Niş Ürün ve Akıllı Alıcı Araştırma Sistemi")
+st.caption("Ticaret verisi UN Comtrade'den canlı çekilir. Alıcı Radarı, ürünlerinizle eşleşen alıcıları otomatik tespit eder.")
 
 tab_discover, tab_radar, tab_trade, tab_logistics, tab_buyer, tab_report = st.tabs([
     "🎯 Niş Ürün Keşfi",
-    "📡 Alıcı Radarı (Oto)",
+    "📡 Alıcı Radarı & Sinyal",
     "📊 Ticaret Verisi",
     "🚚 Lojistik",
     "🤝 Alıcı Notları",
@@ -142,16 +165,17 @@ with tab_discover:
             st.write(f"**Gerekçe:** {p['Gerekçe']}")
             st.write(f"**Kanıt:** {p['Kanıt']}")
             st.write(f"**Rakip:** {p['Rakip']}")
+            st.caption(f"Otomatik eşleşme anahtar kelimeleri: {', '.join(p['keywords'])}")
     st.divider()
     st.subheader("Niş ürün aksiyon takibi")
     editable_table("niche_notes", list(st.session_state["niche_notes"].columns), "niche_editor")
 
 # =========================================================
-# TAB 2 — ALICI RADARI (OTOMATİK)
+# TAB 2 — ALICI RADARI & SİNYAL (EŞLEŞTİRME)
 # =========================================================
 with tab_radar:
-    st.header("📡 Canlı Alıcı Radarı")
-    st.markdown("Sistem, **Apify API** üzerinden Alibaba ve Dünya Bankası verilerini tarayarak Irak'tan ürün arayanları bulur.")
+    st.header("📡 Canlı Alıcı Radarı ve Eşleştirme Sinyali")
+    st.markdown("Sistem, çekilen talepleri **Niş Ürün Keşfi** sekmesindeki ürünlerinizle eşleştirir. Eşleşme varsa yeşil sinyal verir.")
     
     token_input = st.text_input("Apify API Token (Gizli tutulur)", type="password", help="console.apify.com adresinden ücretsiz alabilirsiniz.")
     
@@ -159,7 +183,7 @@ with tab_radar:
     with c1: use_alibaba = st.checkbox("Alibaba RFQ (Irak) Taranacak", value=True)
     with c2: use_mena = st.checkbox("MENA İhaleleri (Irak) Taranacak", value=True)
     
-    if st.button("🚀 Canlı Radarı Başlat", type="primary", use_container_width=True):
+    if st.button("🚀 Radarı Başlat ve Eşleştir", type="primary", use_container_width=True):
         if not token_input:
             st.warning("Lütfen Apify API Token'ınızı girin. (Anahtarınız yoksa aşağıdaki manuel bölümü kullanın)")
         else:
@@ -189,28 +213,58 @@ with tab_radar:
             
             if all_results:
                 df_res = pd.DataFrame(all_results)
-                st.success(f"{len(df_res)} canlı talep bulundu!")
-                st.dataframe(df_res, use_container_width=True)
+                
+                # EŞLEŞTİRME MANTIĞI BURADA ÇALIŞIYOR
+                df_res["🎯 Eşleşen Ürün"] = df_res["Ürün"].apply(check_match)
+                
+                # Eşleşenleri filtrele
+                matched_df = df_res[df_res["🎯 Eşleşen Ürün"].notna()]
+                unmatched_df = df_res[df_res["🎯 Eşleşen Ürün"].isna()]
+
+                # SİNYAL MEKANİZMASI
+                if not matched_df.empty:
+                    st.toast(f"🚨 {len(matched_df)} adet eşleşme bulundu!", icon="🎯")
+                    st.success(f"🚨 **SİNYAL:** Niş ürünlerinizle birebir eşleşen **{len(matched_df)}** alıcı talebi bulundu! Aşağıdan inceleyebilirsiniz.")
+                    
+                    st.subheader("🔥 Yüksek Potansiyelli Eşleşmeler")
+                    st.dataframe(
+                        matched_df.style.apply(lambda x: ['background: #d4edda'] * len(x), axis=1),
+                        use_container_width=True
+                    )
+                else:
+                    st.info("Taranan talepler arasında niş ürünlerinizle eşleşen bir başlık bulunamadı.")
+
+                st.subheader("Diğer Tüm Talepler")
+                st.dataframe(unmatched_df, use_container_width=True)
+                
             else:
-                st.info("Şu an yeni talep bulunamadı veya API limiti doldu.")
+                st.warning("Şu an yeni talep bulunamadı veya API limiti doldu.")
 
     st.divider()
     st.subheader("📝 Manuel Fırsat Ekle")
-    st.caption("Diğer platformlardan (Toolmart, WhatsApp, Ticaret Odası) gördüğünüz talepleri buraya ekleyin.")
+    st.caption("Diğer platformlardan gördüğünüz talepleri buraya ekleyin. Sistem bu talepleri de eşleştirmeye çalışır.")
     
     with st.form("manuel_form", clear_on_submit=True):
         c1, c2 = st.columns(2)
         with c1:
-            urun = st.text_input("Ürün / Talep")
-            kaynak = st.text_input("Kaynak")
+            urun = st.text_input("Ürün / Talep Başlığı")
+            kaynak = st.text_input("Kaynak (ör. Toolmart, WhatsApp)")
         with c2:
             miktar = st.text_input("Miktar")
             son_tarih = st.date_input("Son Teklif Tarihi")
-        eklendi = st.form_submit_button("Fırsatı Kaydet")
+        eklendi = st.form_submit_button("Fırsatı Kaydet ve Eşleştir")
         
     if eklendi:
-        st.session_state["manuel_firsatlar"].append({"Kaynak": kaynak, "Ürün": urun, "Miktar": miktar, "Son Teklif": str(son_tarih)})
-        st.success("Manuel talep eklendi.")
+        eslesme = check_match(urun)
+        st.session_state["manuel_firsatlar"].append({
+            "Kaynak": kaynak, "Ürün": urun, "Miktar": miktar, 
+            "Son Teklif": str(son_tarih), "Eşleşme": eslesme if eslesme else "-"
+        })
+        if eslesme:
+            st.success(f"Fırsat eklendi. 🚨 **SİNYAL:** Bu talep '{eslesme}' ürününüzle eşleşiyor!")
+            st.balloons()
+        else:
+            st.success("Manuel talep eklendi (Eşleşme bulunamadı).")
         
     if st.session_state["manuel_firsatlar"]:
         st.dataframe(pd.DataFrame(st.session_state["manuel_firsatlar"]), use_container_width=True)
