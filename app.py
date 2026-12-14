@@ -1,6 +1,5 @@
 # app.py
-# Fırsat Sistemi | Irak Niş Ürün ve KOBİ Odaklı Araştırma
-# Canlı veri: UN Comtrade Public Preview API
+# Fırsat Sistemi | Irak Niş Ürün ve KOBİ Odaklı Araştırma + Otomatik Alıcı Radarı
 
 import streamlit as st
 import pandas as pd
@@ -11,12 +10,15 @@ import io
 import zipfile
 from datetime import date
 
-st.set_page_config(page_title="Fırsat Sistemi | Niş Ürün", page_icon="🎯", layout="wide")
+st.set_page_config(page_title="Fırsat Sistemi | Irak Pazarı", page_icon="🎯", layout="wide")
 
 API_URL = "https://comtradeapi.un.org/public/v1/preview/C/A/HS"
 IRAQ_CODE, TURKEY_CODE, WORLD_CODE = 368, 792, 0
 
-# --- Yardımcı Fonksiyonlar ---
+# =========================================================
+# YARDIMCI FONKSİYONLAR
+# =========================================================
+
 def money(v):
     return "Veri yok" if v is None else f"${v:,.0f}"
 
@@ -57,64 +59,76 @@ def editable_table(state_key, cols, editor_key):
     st.session_state[state_key] = ed
     return ed
 
-# --- Niş Ürün Adayları (KOBİ Odaklı) ---
+# =========================================================
+# OTAMATİK ALICI RADARI (APIFY) FONKSİYONLARI
+# =========================================================
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_alibaba_rfqs(token, country_filter="Iraq"):
+    actor_id = "apt_marble~alibaba-rfq-scraper"
+    url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+    payload = {"country": country_filter, "maxItems": 20, "language": "en"}
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=90)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        return [{"error": f"Alibaba RFQ çekilemedi: {e}"}]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_mena_tenders(token, country="Iraq"):
+    actor_id = "alfhar~mena-tenders-scraper"
+    url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+    payload = {"countries": [country], "maxItems": 20}
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=90)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        return [{"error": f"MENA İhaleleri çekilemedi: {e}"}]
+
+# =========================================================
+# VERİ TANIMLARI VE BAŞLANGIÇ DURUMU
+# =========================================================
+
 NICHE_PRODUCTS = [
-    {"Ürün": "İşlemeli Kumaş ve Motifler", "HS": "581092",
-     "Gerekçe": "Hafif, yüksek katma değer; tekstil atölyelerine küçük partilerle satış.",
-     "Kanıt": "Irak ithalatı 41,1M$ (Nis 2025-Mart 2026); ana alıcılar konfeksiyon/ev tekstili üreticileri.",
-     "Rakip": "Çin, Türkiye"},
-    {"Ürün": "Kadın Çorabı (Modesty Odaklı)", "HS": "6115",
-     "Gerekçe": "Irak pazarının %85-95'i ithal; orta segment ve özel etiketli ürünlerde boşluk. Düşük ağırlık.",
-     "Kanıt": "Çin %83, Türkiye %9 pay. Modesty odaklı ürünler daha yüksek marj sunuyor.",
-     "Rakip": "Çin, İran"},
-    {"Ürün": "Şal, Eşarp ve Örgü Tekstiller", "HS": "6117",
-     "Gerekçe": "Türkiye'nin %9,4 pay ile ikinci tedarikçi olduğu, Çin'in domine ettiği alan. Hacim küçük, değer yüksek.",
-     "Kanıt": "Dijital/sosyal ticaret perakende satışların %5-12'si ve büyüyor.",
-     "Rakip": "Çin"},
-    {"Ürün": "Kapitone Tekstil Ürünleri", "HS": "5810",
-     "Gerekçe": "Türkiye en büyük tedarikçi. Mobilya ve otel yatırımlarıyla talep artıyor.",
-     "Kanıt": "Erbil/Bağdat'ta inşaat ve modern perakende yoğun; otel talebi kuzeyde büyüyor.",
-     "Rakip": "Çin"},
-    {"Ürün": "Dekoratif Ev Tekstili (Halı Dışı)", "HS": "6304",
-     "Gerekçe": "Yeniden yapılanma ve konut yatırımlarıyla talep artıyor. Türk ürünleri kalite/tasarımla tercih ediliyor.",
-     "Kanıt": "Konut sayısındaki artışa paralel ev tekstili talebi artıyor.",
-     "Rakip": "İran, Çin"},
-    {"Ürün": "Ambalajlı Şekerleme (Hediyelik)", "HS": "170490, 170410",
-     "Gerekçe": "Ramazan/bayram dönemlerinde kutulu seriler için KOBİ ölçeğinde fırsat.",
-     "Kanıt": "Gıda ihracatında PSI zorunlu; etiketleme kuralları net.",
-     "Rakip": "İran, BAE"},
-    {"Ürün": "İşlenmiş Doğal Taş (Küçük Parti)", "HS": "6802",
-     "Gerekçe": "Türkiye Irak doğal taş ithalatının %70'i. Küçük müteahhit ve dekorasyon projelerine satış.",
-     "Kanıt": "Perakende satışlar konut sahipleri ve küçük müteahhitler tarafından yönlendiriliyor.",
-     "Rakip": "İtalya, Çin, Hindistan"},
-    {"Ürün": "Mobilya Aksesuarları ve Parçaları", "HS": "940399",
-     "Gerekçe": "Büyük mobilya yerine aksesuar/parça; düşük hacim, yüksek çeşitlilik.",
-     "Kanıt": "Erbil/Süleymaniye'de mobilyanın büyük kısmı Türk marka/ithalatçı ürünlerinden oluşuyor.",
-     "Rakip": "Çin, İran"},
+    {"Ürün": "İşlemeli Kumaş ve Motifler", "HS": "581092", "Gerekçe": "Hafif, yüksek katma değer; küçük partilerle satış.", "Kanıt": "Irak ithalatı 41,1M$; konfeksiyon üreticileri alıcı.", "Rakip": "Çin, Türkiye"},
+    {"Ürün": "Kadın Çorabı (Modesty Odaklı)", "HS": "6115", "Gerekçe": "Pazarın %85-95'i ithal; özel etiketli ürünlerde boşluk.", "Kanıt": "Çin %83, Türkiye %9 pay.", "Rakip": "Çin, İran"},
+    {"Ürün": "Şal, Eşarp ve Örgü Tekstiller", "HS": "6117", "Gerekçe": "Türkiye %9,4 ile ikinci. Hacim küçük, değer yüksek.", "Kanıt": "Dijital ticaret perakendenin %5-12'si.", "Rakip": "Çin"},
+    {"Ürün": "Kapitone Tekstil Ürünleri", "HS": "5810", "Gerekçe": "Türkiye en büyük tedarikçi. Mobilya/otel yatırımları.", "Kanıt": "Erbil/Bağdat'ta inşaat yoğun.", "Rakip": "Çin"},
+    {"Ürün": "Ambalajlı Şekerleme", "HS": "170490", "Gerekçe": "Ramazan/bayram dönemlerinde kutulu seriler.", "Kanıt": "Gıdada PSI zorunlu, etiketleme kuralları net.", "Rakip": "İran, BAE"},
+    {"Ürün": "İşlenmiş Doğal Taş", "HS": "6802", "Gerekçe": "Türkiye ithalatın %70'i. Küçük projelere satış.", "Kanıt": "Küçük müteahhitler yönlendiriyor.", "Rakip": "İtalya, Çin"},
+    {"Ürün": "Mobilya Aksesuarları", "HS": "940399", "Gerekçe": "Düşük hacim, yüksek çeşitlilik.", "Kanıt": "Erbil'de mobilya Türk markalarından.", "Rakip": "Çin, İran"}
 ]
 
-# --- Session State Başlatma ---
 def init_state():
     defaults = {
         "buyer_notes": [],
-        "logistics_notes": pd.DataFrame(columns=["Konu", "Güzergah/Kapı", "Risk", "Önlem", "Kaynak", "Not"]),
+        "logistics_notes": pd.DataFrame(columns=["Konu", "Güzergah", "Risk", "Önlem", "Kaynak"]),
         "niche_notes": pd.DataFrame(columns=["Ürün", "HS", "Aksiyon", "Kanıt Durumu", "Not"]),
+        "manuel_firsatlar": [],
         "research_errors": []
     }
     for k, v in defaults.items():
         if k not in st.session_state: st.session_state[k] = v
 init_state()
 
+# =========================================================
+# ARAYÜZ BAŞLIĞI
+# =========================================================
 st.title("🎯 IRAQ NICHE MARKET RESEARCH")
-st.subheader("KOBİ Odaklı Niş Ürün ve Küçük Parti İhracat Araştırma Sistemi")
-st.caption("Ticaret verisi UN Comtrade'den canlı çekilir. Niş adaylar ve lojistik/alıcı kayıtları sizin doğrulamanıza dayanır.")
+st.subheader("KOBİ Odaklı Niş Ürün ve Otomatik Alıcı Araştırma Sistemi")
+st.caption("Ticaret verisi UN Comtrade'den canlı çekilir. Alıcı Radarı anlık talepleri tarar. Kayıtlar sizin doğrulamanıza dayanır.")
 
-tab_discover, tab_trade, tab_logistics, tab_buyer, tab_report = st.tabs([
+tab_discover, tab_radar, tab_trade, tab_logistics, tab_buyer, tab_report = st.tabs([
     "🎯 Niş Ürün Keşfi",
-    "📊 Ticaret Verisi (HS Bazlı)",
-    "🚚 Küçük Parti Lojistik",
-    "🤝 Alıcı Keşif",
-    "📁 Rapor & Dışa Aktarma"
+    "📡 Alıcı Radarı (Oto)",
+    "📊 Ticaret Verisi",
+    "🚚 Lojistik",
+    "🤝 Alıcı Notları",
+    "📁 Rapor & İndir"
 ])
 
 # =========================================================
@@ -122,28 +136,90 @@ tab_discover, tab_trade, tab_logistics, tab_buyer, tab_report = st.tabs([
 # =========================================================
 with tab_discover:
     st.header("KOBİ'ler için niş ürün adayları")
-    st.info("Aşağıdaki adaylar; düşük MOQ, düşük navlun maliyeti ve yüksek marj potansiyeli kriterlerine göre seçilmiştir. "
-            "Her aday için ticaret verisini 'Ticaret Verisi' sekmesinden HS koduyla sorgulayabilirsiniz.")
-
+    st.info("Aşağıdaki adaylar; düşük MOQ, düşük navlun ve yüksek marj kriterlerine göre seçilmiştir.")
     for i, p in enumerate(NICHE_PRODUCTS):
         with st.expander(f"{i+1}. {p['Ürün']} (HS: {p['HS']})"):
             st.write(f"**Gerekçe:** {p['Gerekçe']}")
             st.write(f"**Kanıt:** {p['Kanıt']}")
             st.write(f"**Rakip:** {p['Rakip']}")
-            st.caption("Bu bir aday listesidir; kesin fırsat kararı için alıcı görüşmesi ve numune süreci gerekir.")
-
     st.divider()
     st.subheader("Niş ürün aksiyon takibi")
-    st.write("Beğendiğiniz adaylar için aksiyon durumunu buraya kaydedin.")
     editable_table("niche_notes", list(st.session_state["niche_notes"].columns), "niche_editor")
 
 # =========================================================
-# TAB 2 — TİCARET VERİSİ (HS BAZLI)
+# TAB 2 — ALICI RADARI (OTOMATİK)
+# =========================================================
+with tab_radar:
+    st.header("📡 Canlı Alıcı Radarı")
+    st.markdown("Sistem, **Apify API** üzerinden Alibaba ve Dünya Bankası verilerini tarayarak Irak'tan ürün arayanları bulur.")
+    
+    token_input = st.text_input("Apify API Token (Gizli tutulur)", type="password", help="console.apify.com adresinden ücretsiz alabilirsiniz.")
+    
+    c1, c2 = st.columns(2)
+    with c1: use_alibaba = st.checkbox("Alibaba RFQ (Irak) Taranacak", value=True)
+    with c2: use_mena = st.checkbox("MENA İhaleleri (Irak) Taranacak", value=True)
+    
+    if st.button("🚀 Canlı Radarı Başlat", type="primary", use_container_width=True):
+        if not token_input:
+            st.warning("Lütfen Apify API Token'ınızı girin. (Anahtarınız yoksa aşağıdaki manuel bölümü kullanın)")
+        else:
+            all_results = []
+            if use_alibaba:
+                with st.spinner("Alibaba taranıyor..."):
+                    rfqs = fetch_alibaba_rfqs(token_input)
+                    for r in rfqs:
+                        if "error" in r: st.error(r["error"])
+                        else:
+                            all_results.append({
+                                "Kaynak": "Alibaba RFQ", "Ürün": r.get("title", "Bilinmiyor"),
+                                "Miktar": r.get("quantity", "-"), "Ülke": r.get("country", "Iraq"),
+                                "Son Teklif": r.get("closingDate", "-"), "Durum": "Açık"
+                            })
+            if use_mena:
+                with st.spinner("MENA taranıyor..."):
+                    tenders = fetch_mena_tenders(token_input)
+                    for t in tenders:
+                        if "error" in t: st.error(t["error"])
+                        else:
+                            all_results.append({
+                                "Kaynak": "MENA İhale", "Ürün": t.get("title", "Bilinmiyor"),
+                                "Miktar": "-", "Ülke": t.get("country", "Iraq"),
+                                "Son Teklif": t.get("deadline", "-"), "Durum": "Açık"
+                            })
+            
+            if all_results:
+                df_res = pd.DataFrame(all_results)
+                st.success(f"{len(df_res)} canlı talep bulundu!")
+                st.dataframe(df_res, use_container_width=True)
+            else:
+                st.info("Şu an yeni talep bulunamadı veya API limiti doldu.")
+
+    st.divider()
+    st.subheader("📝 Manuel Fırsat Ekle")
+    st.caption("Diğer platformlardan (Toolmart, WhatsApp, Ticaret Odası) gördüğünüz talepleri buraya ekleyin.")
+    
+    with st.form("manuel_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            urun = st.text_input("Ürün / Talep")
+            kaynak = st.text_input("Kaynak")
+        with c2:
+            miktar = st.text_input("Miktar")
+            son_tarih = st.date_input("Son Teklif Tarihi")
+        eklendi = st.form_submit_button("Fırsatı Kaydet")
+        
+    if eklendi:
+        st.session_state["manuel_firsatlar"].append({"Kaynak": kaynak, "Ürün": urun, "Miktar": miktar, "Son Teklif": str(son_tarih)})
+        st.success("Manuel talep eklendi.")
+        
+    if st.session_state["manuel_firsatlar"]:
+        st.dataframe(pd.DataFrame(st.session_state["manuel_firsatlar"]), use_container_width=True)
+
+# =========================================================
+# TAB 3 — TİCARET VERİSİ
 # =========================================================
 with tab_trade:
     st.header("HS kodu ile Irak ithalatı ve Türkiye ihracatı")
-    st.caption("Niş adaylardan birinin HS kodunu buraya girerek yıllara göre ithalat ve Türkiye payını görebilirsiniz.")
-
     c1, c2, c3 = st.columns(3)
     with c1: hs_code = st.text_input("HS kodu", value="581092", key="hs_input").strip()
     with c2: start_year = st.selectbox("Başlangıç", list(range(2019, 2027)), index=2, key="sy")
@@ -152,9 +228,7 @@ with tab_trade:
     valid = bool(re.fullmatch(r"\d{2}|\d{4}|\d{6}", hs_code))
     if not valid: st.error("HS kodu 2, 4 veya 6 haneli olmalıdır.")
 
-    run = st.button("🔍 VERİYİ ÇEK", type="primary", use_container_width=True, disabled=not valid)
-
-    if run and valid:
+    if st.button("🔍 VERİYİ ÇEK", type="primary", use_container_width=True, disabled=not valid):
         years = list(range(start_year, end_year + 1))
         imp_rows, tr_rows, errors = [], [], []
         prog = st.progress(0); status = st.empty()
@@ -164,21 +238,19 @@ with tab_trade:
             try:
                 status.write(f"{y}: Irak ithalatı...")
                 df_i = get_trade_data(IRAQ_CODE, y, hs_code, "M", WORLD_CODE)
-                imp_rows.append({"Yıl": y, "İthalat (USD)": safe_sum(df_i, "primaryValue"),
-                                 "Net ağırlık (kg)": safe_sum(df_i, "netWgt")})
+                imp_rows.append({"Yıl": y, "İthalat (USD)": safe_sum(df_i, "primaryValue"), "Ağırlık (kg)": safe_sum(df_i, "netWgt")})
             except Exception as e:
                 errors.append(f"{y} ithalat: {e}")
-                imp_rows.append({"Yıl": y, "İthalat (USD)": None, "Net ağırlık (kg)": None})
+                imp_rows.append({"Yıl": y, "İthalat (USD)": None, "Ağırlık (kg)": None})
             done += 1; prog.progress(done / total)
 
             try:
                 status.write(f"{y}: Türkiye ihracatı...")
                 df_t = get_trade_data(TURKEY_CODE, y, hs_code, "X", IRAQ_CODE)
-                tr_rows.append({"Yıl": y, "Türkiye ihracatı (USD)": safe_sum(df_t, "primaryValue"),
-                                "Net ağırlık (kg)": safe_sum(df_t, "netWgt")})
+                tr_rows.append({"Yıl": y, "Türkiye İhracatı (USD)": safe_sum(df_t, "primaryValue"), "Ağırlık (kg)": safe_sum(df_t, "netWgt")})
             except Exception as e:
                 errors.append(f"{y} Türkiye: {e}")
-                tr_rows.append({"Yıl": y, "Türkiye ihracatı (USD)": None, "Net ağırlık (kg)": None})
+                tr_rows.append({"Yıl": y, "Türkiye İhracatı (USD)": None, "Ağırlık (kg)": None})
             done += 1; prog.progress(done / total)
 
         status.success("Tamamlandı.")
@@ -192,112 +264,64 @@ with tab_trade:
         st.subheader(f"Sonuçlar: HS {hs}")
         st.dataframe(imp_df, use_container_width=True)
         if not imp_df.dropna(subset=["İthalat (USD)"]).empty:
-            st.plotly_chart(px.bar(imp_df.dropna(subset=["İthalat (USD)"]), x="Yıl", y="İthalat (USD)",
-                                   title="Irak ithalatı"), use_container_width=True)
+            st.plotly_chart(px.bar(imp_df.dropna(subset=["İthalat (USD)"]), x="Yıl", y="İthalat (USD)", title="Irak İthalatı"), use_container_width=True)
         st.dataframe(tr_df, use_container_width=True)
-        if not tr_df.dropna(subset=["Türkiye ihracatı (USD)"]).empty:
-            st.plotly_chart(px.line(tr_df.dropna(subset=["Türkiye ihracatı (USD)"]), x="Yıl",
-                                    y="Türkiye ihracatı (USD)", markers=True,
-                                    title="Türkiye'nin Irak'a ihracatı"), use_container_width=True)
-        if errors := st.session_state.get("research_errors"):
-            with st.expander("Uyarılar"):
-                for e in errors: st.write("• " + e) # =========================================================
-# TAB 3 — KÜÇÜK PARTİ LOJİSTİK
+        if not tr_df.dropna(subset=["Türkiye İhracatı (USD)"]).empty:
+            st.plotly_chart(px.line(tr_df.dropna(subset=["Türkiye İhracatı (USD)"]), x="Yıl", y="Türkiye İhracatı (USD)", markers=True, title="Türkiye İhracatı"), use_container_width=True)
+
+# =========================================================
+# TAB 4 — LOJİSTİK
 # =========================================================
 with tab_logistics:
-    st.header("Küçük parti (1-5 palet / 100-500 kg) lojistik ve gümrük kaydı")
-    st.warning("Küçük gönderilerde sınır kapısı seçimi, belge hazırlığı ve bekleme süreleri kritik önemdedir. "
-               "Aşağıdaki kayıtları nakliyeciniz ve gümrük müşavirinizle doğrulayın.")
-
-    st.markdown("""
-    **Küçük parti için kritik başlıklar:**
-    - **Habur / İbrahim Halil:** IKBY'ye girişte daha hızlı; ancak Bağdat'a geçişte ikincil federal kontrol olabilir[reference:10].
-    - **Erbil Havalimanı:** Küçük ve acil gönderiler için hava kargo seçeneği; DHL/FedEx mevcut[reference:11].
-    - **Belgeler:** Ticari fatura, paketleme listesi, menşe şahadetnamesi, CMR; bazı ürünlerde CoC (COSQC) ve gıdada PSI zorunlu[reference:12][reference:13].
-    - **Vergi:** Standart gümrük vergisi %0-30; yeniden yapılanma muafiyetleri olabilir. Federal düzeyde KDV yok; IKBY'de bazı ürünlerde ÖTV var[reference:14][reference:15].
-    - **Ödeme:** IKBY'den federal Irak'a geçişte banka transferi ön bildirim (ön kod 05) gerektirebilir[reference:16].
-    """)
+    st.header("Küçük parti (1-5 palet) lojistik ve gümrük kaydı")
+    st.warning("Habur/İbrahim Halil geçişleri, CoC/PSI gereklilikleri ve IKBY-Bağdat sistemi farklarını buraya not edin.")
     editable_table("logistics_notes", list(st.session_state["logistics_notes"].columns), "log_editor")
 
 # =========================================================
-# TAB 4 — ALICI KEŞİF
+# TAB 5 — ALICI NOTLARI (MANUEL)
 # =========================================================
 with tab_buyer:
-    st.header("Küçük ölçekli alıcı ve distribütör keşfi")
-    st.write("Bu bölümde Erbil, Süleymaniye, Duhok ve Bağdat'taki küçük/orta ölçekli alıcı görüşmelerinizi kaydedin.")
-
-    st.markdown("""
-    **Doğrulanmış alıcı bulma kanalları:**
-    - **T.C. Ticaret Bakanlığı "Müşavire Danışın"** uygulaması: potansiyel ithalatçı listeleri talep edilebilir[reference:17].
-    - **Dalil Iraq Business Directory:** Irak şirket rehberi (daliliraq.com)[reference:18].
-    - **Erbil Ticaret ve Sanayi Odası:** +964 750 735 8937 / info@erbilchamber.com[reference:19].
-    - **Irak Ticaret Odaları Federasyonu:** fice.org.iq[reference:20].
-    - **Go4WorldBusiness:** "Furniture Buyers & Importers in Iraq" gibi sektörel listeler[reference:21].
-    """)
-
+    st.header("Alıcı ve distribütör görüşme notları")
     with st.form("buyer_form", clear_on_submit=True):
         c1, c2 = st.columns(2)
         with c1:
             company = st.text_input("İşletme adı")
             city = st.selectbox("Şehir", ["Erbil", "Süleymaniye", "Duhok", "Bağdat", "Basra", "Diğer"])
-            product = st.text_input("İlgilendiği niş ürün / HS")
+            product = st.text_input("İlgilendiği ürün / HS")
         with c2:
-            contact = st.text_input("Görüşülen kişi / görev")
-            need = st.text_input("Aylık ihtiyaç (adet/kg)")
-            evidence = st.selectbox("Talep kanıtı", ["Henüz doğrulanmadı", "Sözlü talep", "Yazılı talep",
-                                                     "Teklif istendi", "Numune istendi", "Deneme siparişi"])
-        problem = st.text_area("Tedarik sorunu / eksiklik")
-        submitted = st.form_submit_button("Alıcı notunu kaydet")
-
+            contact = st.text_input("İlgili kişi")
+            need = st.text_input("Aylık ihtiyaç")
+            evidence = st.selectbox("Kanıt Seviyesi", ["Henüz doğrulanmadı", "Sözlü talep", "Yazılı talep", "Numune istendi", "Deneme siparişi"])
+        submitted = st.form_submit_button("Notu Kaydet")
     if submitted:
-        st.session_state["buyer_notes"].append({
-            "İşletme": company, "Şehir": city, "Ürün/HS": product, "İlgili kişi": contact,
-            "Aylık ihtiyaç": need, "Talep kanıtı": evidence, "Sorun": problem
-        })
+        st.session_state["buyer_notes"].append({"İşletme": company, "Şehir": city, "Ürün": product, "İlgili Kişi": contact, "İhtiyaç": need, "Kanıt": evidence})
         st.success("Not kaydedildi.")
-
     if st.session_state["buyer_notes"]:
-        bdf = pd.DataFrame(st.session_state["buyer_notes"])
-        st.dataframe(bdf, use_container_width=True)
-        show_download(bdf, "kobi_alici_notlari.csv")
-        if st.button("🗑️ Notları temizle"):
-            st.session_state["buyer_notes"] = []
-            st.rerun()
+        st.dataframe(pd.DataFrame(st.session_state["buyer_notes"]), use_container_width=True)
 
 # =========================================================
-# TAB 5 — RAPOR & DIŞA AKTARMA
+# TAB 6 — RAPOR
 # =========================================================
 with tab_report:
-    st.header("Araştırma raporu ve dışa aktarma")
-    st.write("Tüm doğrulanmış kayıtlarınızı tek bir ZIP paketinde indirin.")
-
-    summary = []
-    for label, key in [("Niş Ürün Aksiyon", "niche_notes"), ("Lojistik", "logistics_notes")]:
-        df = st.session_state.get(key)
-        summary.append({"Modül": label, "Kayıt sayısı": 0 if df is None else len(df)})
-    summary.append({"Modül": "Alıcı Notları", "Kayıt sayısı": len(st.session_state.get("buyer_notes", []))})
-    st.dataframe(pd.DataFrame(summary), use_container_width=True)
-
+    st.header("Rapor ve Dışa Aktarma")
     files = {
         "nis_urun_aksiyon.csv": st.session_state.get("niche_notes"),
         "lojistik.csv": st.session_state.get("logistics_notes"),
-        "alici_notlari.csv": pd.DataFrame(st.session_state.get("buyer_notes", []))
+        "alici_notlari.csv": pd.DataFrame(st.session_state.get("buyer_notes", [])),
+        "manuel_firsatlar.csv": pd.DataFrame(st.session_state.get("manuel_firsatlar", []))
     }
     if "imp_df" in st.session_state:
-        hs = st.session_state.get("hs_used", "x")
-        files[f"irak_ithalat_HS_{hs}.csv"] = st.session_state["imp_df"]
-        files[f"turkiye_ihracat_HS_{hs}.csv"] = st.session_state["tr_df"]
+        files[f"irak_ithalat_HS_{st.session_state.get('hs_used', 'x')}.csv"] = st.session_state["imp_df"]
+        files[f"turkiye_ihracat_HS_{st.session_state.get('hs_used', 'x')}.csv"] = st.session_state["tr_df"]
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, df in files.items():
             if df is not None and not df.empty:
                 zf.writestr(name, df.to_csv(index=False).encode("utf-8-sig"))
+                
     if buf.getbuffer().nbytes > 0:
-        st.download_button("⬇️ TÜM ARAŞTIRMA PAKETİNİ İNDİR (ZIP)", data=buf.getvalue(),
-                           file_name="irak_nis_kobi_arastirma.zip", mime="application/zip", key="zip_all")
+        st.download_button("⬇️ TÜM ARAŞTIRMA DOSYALARINI İNDİR (ZIP)", data=buf.getvalue(),
+                           file_name="irak_nis_arastirma_paketi.zip", mime="application/zip", use_container_width=True)
     else:
-        st.info("İndirilecek doğrulanmış kayıt yok.")
-
-    st.caption("Kaynaklar: UN Comtrade, T.C. Ticaret Bakanlığı Irak sektör raporları, IndexBox, IAM, Rateships. "
-               "Bu araç karar destek amaçlıdır; ticari başarı garantisi vermez.")
+        st.info("Henüz indirilecek kayıt bulunmuyor. Lütfen sekmelerden veri ekleyin.")
