@@ -1,5 +1,5 @@
 # app.py - PARÇA 1
-# Suriye İçi KOBİ Alıcı Bulma, Normalleştirme ve Otomatik Temas Sistemi
+# Suriye İçi KOBİ Bulma: SyriaYP Dizini + DuckDuckGo/Bing Arama Motoru Kazıma
 
 import streamlit as st
 import pandas as pd
@@ -8,49 +8,41 @@ import re
 import io
 import zipfile
 import smtplib
+import time
+from bs4 import BeautifulSoup
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, urljoin
 from datetime import date
 
-st.set_page_config(page_title="Suriye İçi KOBİ Sistemi", page_icon="🇸🇾", layout="wide")
+st.set_page_config(page_title="Suriye KOBİ | SyriaYP + Arama Motoru", page_icon="🇸🇾", layout="wide")
 
 # =========================================================
-# SURİYE ŞEHİRLERİ KOORDİNATLARI (Güney,Batı,Kuzey,Doğu)
+# SABİTLER
 # =========================================================
-SYRIA_CITIES = {
-    "Şam (Damascus)": {"bbox": "33.42,36.18,33.60,36.38", "en": "Damascus", "ar": "دمشق"},
-    "Halep (Aleppo)": {"bbox": "36.10,37.05,36.32,37.30", "en": "Aleppo", "ar": "حلب"},
-    "Humus (Homs)": {"bbox": "34.62,36.62,34.82,36.82", "en": "Homs", "ar": "حمص"},
-    "Lazkiye (Latakia)": {"bbox": "35.45,35.70,35.65,35.90", "en": "Latakia", "ar": "اللاذقية"},
-    "Hama": {"bbox": "34.95,36.65,35.20,36.90", "en": "Hama", "ar": "حماة"},
-    "Tartus": {"bbox": "34.80,35.80,35.00,36.00", "en": "Tartus", "ar": "طرطوس"},
-    "İdlib (Idlib)": {"bbox": "35.85,36.55,36.05,36.75", "en": "Idlib", "ar": "إدلب"},
-    "Deraa": {"bbox": "32.55,36.00,32.80,36.25", "en": "Daraa", "ar": "درعا"},
-    "Rakka (Raqqa)": {"bbox": "35.85,38.90,36.05,39.10", "en": "Raqqa", "ar": "الرقة"},
-    "Deyrizor (Deir ez-Zor)": {"bbox": "35.25,40.05,35.45,40.25", "en": "Deir ez-Zor", "ar": "دير الزور"}
+SYRIAYP_BASE = "https://www.syriayp.com"
+SYRIAYP_CATEGORIES = {
+    "İthalat ve İhracat Acenteleri": "/category/Import_and_Export_agents",
+    "Yurt Dışı İşletmeler": "/category/Overseas_business",
+    "Ticaret Şirketleri": "/category/Trading_companies",
+    "Sanayi Şirketleri": "/category/Industrial_companies",
+    "Toptancılar": "/category/Wholesalers",
 }
 
-# Erişilebilirliği yüksek sunucular önce denenecek
-OVERPASS_ENDPOINTS = [
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
-    "https://overpass-api.de/api/interpreter",
-    "https://lz4.overpass-api.de/api/interpreter",
-]
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ar,en-US;q=0.9,tr;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
 EXCLUDE_NAMES = [
-    "a101", "bim", "şok", "sok", "migros", "carrefour", "file market", "hakmar",
-    "metro", "macrocenter", "lidl", "koçtaş", "koctas", "beko", "vestel", "turkcell"
+    "a101", "bim", "şok", "sok", "migros", "carrefour", "hakmar", "metro",
+    "macrocenter", "lidl", "koçtaş", "koctas", "beko", "vestel", "turkcell"
 ]
-
-RETAIL_ONLY_SHOPS = {
-    "supermarket", "convenience", "greengrocer", "butcher", "bakery",
-    "pastry", "kiosk", "newsagent", "tobacco", "mobile_phone", "clothes",
-    "shoes", "fashion", "boutique"
-}
 
 # =========================================================
 # YARDIMCI FONKSİYONLAR
@@ -125,180 +117,152 @@ def score_lead(row):
     return min(score, 100)
 
 
-def is_valid_syrian_sme(name, tags):
-    if not name:
-        return False
-    name_l = str(name).lower()
-    if any(ex in name_l for ex in EXCLUDE_NAMES):
-        return False
-    shop_tag = str(tags.get("shop", "")).lower()
-    office_tag = str(tags.get("office", "")).lower()
-    craft_tag = str(tags.get("craft", "")).lower()
-    industrial_tag = str(tags.get("industrial", "")).lower()
-    combined = " ".join([
-        name_l, shop_tag, office_tag, craft_tag, industrial_tag,
-        str(tags.get("description", "")).lower()
-    ])
-    trade_words = [
-        "wholesale", "toptan", "import", "export", "trade", "company", "office",
-        "industrial", "craft", "factory", "distributor", "supplier", "warehouse",
-        "تجارة", "جملة", "استيراد", "تصدير", "مكتب", "شركة", "معمل", "مستودع", "توزيع", "مصنع"
-    ]
-    if any(w in combined for w in trade_words):
-        return True
-    if shop_tag in RETAIL_ONLY_SHOPS:
-        return False
-    if office_tag or craft_tag or industrial_tag:
-        return True
-    return False
-
-
-def fetch_via_nominatim(city_info, keywords, max_results=40):
-    """Overpass tamamen engellenirse Nominatim (OSM arama) yedeği."""
-    headers = {"User-Agent": "SyriaSME-B2B-Research/2.0"}
-    queries = [
-        f"wholesale {city_info['en']} Syria",
-        f"trading company {city_info['en']} Syria",
-        f"import export {city_info['en']} Syria",
-        f"تجارة جملة {city_info['ar']}",
-        f"استيراد وتصدير {city_info['ar']}",
-    ]
-    rows = []
-    per_q = max(5, max_results // len(queries))
-    for q in queries:
-        try:
-            r = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={
-                    "q": q, "format": "json", "addressdetails": 1,
-                    "extratags": 1, "limit": per_q
-                },
-                headers=headers, timeout=25
-            )
-            if r.status_code != 200:
-                continue
-            for item in r.json():
-                name = item.get("display_name", "").split(",")[0].strip()
-                if not name:
-                    continue
-                extra = item.get("extratags") or {}
-                phone = extra.get("phone") or extra.get("contact:phone") or ""
-                email = extra.get("email") or extra.get("contact:email") or ""
-                website = extra.get("website") or ""
-                if any(ex in name.lower() for ex in EXCLUDE_NAMES):
-                    continue
-                rows.append({
-                    "Firma": name,
-                    "Şehir": city_info["en"],
-                    "Kategori": item.get("type") or "Ticaret / KOBİ",
-                    "Telefon": normalize_phone_sy(phone),
-                    "E-posta": email,
-                    "Web Sitesi": website,
-                    "Adres": item.get("display_name", ""),
-                    "Kaynak": f"Nominatim Yedek ({city_info['en']})",
-                    "Öncelik": 0,
-                    "Durum": "Yeni",
-                    "Son Temas": ""
-                })
-        except Exception:
-            continue
-    return rows
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_syria_osm_leads(city_name, keywords, max_results=60):
-    city_info = SYRIA_CITIES.get(city_name, SYRIA_CITIES["Şam (Damascus)"])
-    bbox = city_info["bbox"]
-    short_city = city_name.split("(")[0].strip()
-
-    # Daha hafif ve hızlı sorgu
-    query = f"""
-    [out:json][timeout:25];
-    (
-      nwr["office"]({bbox});
-      nwr["craft"]({bbox});
-      nwr["industrial"]({bbox});
-      nwr["shop"~"wholesale|trade|hardware|fabric|furniture|building_materials|electronics|general",i]({bbox});
-      nwr["name"~"جملة|استيراد|تصدير|تجارة|مكتب|شركة|معمل|مستودع|توزيع|مصنع",i]({bbox});
-    );
-    out center tags {max_results};
-    """
-
-    headers = {
-        "User-Agent": "SyriaSME-B2B-Research/2.0 (Streamlit App)",
-        "Accept": "application/json"
+def detect_city(text):
+    mapping = {
+        "Şam": ["دمشق", "damascus", "şam"],
+        "Halep": ["حلب", "aleppo", "halep"],
+        "Humus": ["حمص", "homs", "humus"],
+        "Lazkiye": ["اللاذقية", "latakia", "lazkiye"],
+        "Hama": ["حماة", "hama"],
+        "Tartus": ["طرطوس", "tartus"],
+        "İdlib": ["إدلب", "idlib"],
+        "Deraa": ["درعا", "dera", "deraa"],
     }
+    tl = str(text).lower()
+    for cname, keys in mapping.items():
+        if any(k in tl for k in keys):
+            return cname
+    return "Suriye"
 
-    elements = []
-    endpoint_errors = []
-    for endpoint in OVERPASS_ENDPOINTS:
-        try:
-            resp = requests.post(endpoint, data={"data": query}, headers=headers, timeout=25)
-            resp.raise_for_status()
-            data = resp.json()
-            elements = data.get("elements", [])
-            if elements:
-                break
-        except Exception as e:
-            endpoint_errors.append(f"{endpoint}: {e}")
-            continue
 
-    kw_list = [k.strip().lower() for k in keywords.split(",") if k.strip()]
+# =========================================================
+# SYRIAYP KAZIYICI
+# =========================================================
+
+def parse_syriayp_listing(html, category_label):
+    """SyriaYP kategori sayfasındaki şirket kartlarını ayrıştırır."""
+    soup = BeautifulSoup(html, "html.parser")
     rows = []
 
-    # 1) Overpass başarılıysa işle
-    for el in elements:
-        tags = el.get("tags", {})
-        name = tags.get("name", "") or tags.get("operator", "") or tags.get("name:ar", "")
-        if not name or not is_valid_syrian_sme(name, tags):
+    # Şirket bağlantılarını bul (company/ID/slug yapısı)
+    links = soup.select("a[href*='/company/']")
+    seen = set()
+    for a in links:
+        href = a.get("href", "")
+        name = a.get_text(" ", strip=True)
+        if not name or href in seen:
             continue
+        seen.add(href)
 
-        combined_text = " ".join([
-            name.lower(), str(tags.get("shop", "")).lower(),
-            str(tags.get("office", "")).lower(), str(tags.get("craft", "")).lower(),
-            str(tags.get("industrial", "")).lower()
-        ])
-        if kw_list and not any(k in combined_text for k in kw_list):
+        # Bağlantının bulunduğu kartı (parent container) bul
+        card = a.find_parent(["div", "li", "article"]) or a.parent
+        card_text = card.get_text(" ", strip=True) if card else name
+
+        # Telefon yakala (Suriye formatları: 963..., 11-..., 21-..., 31-... vb.)
+        phone_match = re.search(
+            r"(\+?963[\d\s\-]{7,}|00963[\d\s\-]{7,}|(?:0)?\d{1,2}[\-\s]\d{6,8}|\b\d{8,10}\b)",
+            card_text
+        )
+        phone_raw = phone_match.group(0) if phone_match else ""
+        phone = normalize_phone_sy(phone_raw)
+
+        # Adres ve şehir
+        address = card_text.replace(name, "").strip(" -|,")
+        city = detect_city(card_text)
+
+        if any(ex in name.lower() for ex in EXCLUDE_NAMES):
             continue
-
-        phone = tags.get("phone") or tags.get("contact:phone") or tags.get("mobile") or ""
-        email = tags.get("email") or tags.get("contact:email") or ""
-        website = tags.get("website") or tags.get("contact:website") or ""
-        street = tags.get("addr:street", "")
-        house = tags.get("addr:housenumber", "")
-        address = f"{street} {house}".strip() or short_city + ", Suriye"
 
         rows.append({
             "Firma": name,
-            "Şehir": short_city,
-            "Kategori": tags.get("office") or tags.get("shop") or tags.get("craft") or tags.get("industrial") or "Ticaret / KOBİ",
-            "Telefon": normalize_phone_sy(phone),
-            "E-posta": email,
-            "Web Sitesi": website,
-            "Adres": address,
-            "Kaynak": f"Suriye OSM ({short_city})",
+            "Şehir": city,
+            "Kategori": category_label,
+            "Telefon": phone,
+            "E-posta": "",
+            "Web Sitesi": "",
+            "Adres": address or city + ", Suriye",
+            "Kaynak": f"SyriaYP ({category_label})",
             "Öncelik": 0,
             "Durum": "Yeni",
             "Son Temas": ""
         })
+    return rows
 
-    # 2) Overpass hiç sonuç vermediyse veya engellendiyse Nominatim yedeğini dene
-    used_fallback = False
-    if not rows:
-        used_fallback = True
-        rows = fetch_via_nominatim(city_info, keywords, max_results)
 
-    if not rows:
-        err_tail = endpoint_errors[-1] if endpoint_errors else "Kayıt dönmedi"
-        return [], f"Overpass ve Nominatim yedeği sonuç vermedi. Son Overpass hatası: {err_tail}"
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_syriayp_pages(category_slug, pages=2, max_results=60):
+    """SyriaYP kategori sayfalarını sırayla çeker."""
+    rows = []
+    errors = []
+    for page in range(1, pages + 1):
+        url = f"{SYRIAYP_BASE}{category_slug}/{page}" if page > 1 else f"{SYRIAYP_BASE}{category_slug}"
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=25)
+            if resp.status_code == 403:
+                errors.append(f"Sayfa {page}: 403 Forbidden (Cloudflare engeli)")
+                break
+            resp.raise_for_status()
+            page_rows = parse_syriayp_listing(resp.text, category_slug)
+            rows.extend(page_rows)
+            if len(rows) >= max_results:
+                break
+            time.sleep(1.2)  # nazik bekleme
+        except Exception as e:
+            errors.append(f"Sayfa {page}: {e}")
+            break
+    return rows[:max_results], errors
 
-    df = pd.DataFrame(rows)
-    df = df.drop_duplicates(subset=["Firma", "Telefon", "Adres"])
-    df["Öncelik"] = df.apply(score_lead, axis=1)
-    df = df.sort_values(by="Öncelik", ascending=False)
 
-    note = "Nominatim yedeği kullanıldı." if used_fallback else None
-    return df.to_dict("records"), note
+# =========================================================
+# ARAMA MOTORU KAZIYICILARI (DuckDuckGo Lite & Bing)
+# =========================================================
+
+def parse_duckduckgo_lite(html):
+    soup = BeautifulSoup(html, "html.parser")
+    results = []
+    for row in soup.select("tr"):
+        link = row.select_one("a.result-link")
+        snippet = row.select_one("td.result-snippet")
+        if link:
+            results.append({
+                "title": link.get_text(" ", strip=True),
+                "url": link.get("href", ""),
+                "snippet": snippet.get_text(" ", strip=True) if snippet else ""
+            })
+    return results
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_duckduckgo(query, max_results=15):
+    url = "https://lite.duckduckgo.com/lite/"
+    try:
+        resp = requests.post(url, data={"q": query}, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        return parse_duckduckgo_lite(resp.text)[:max_results], None
+    except Exception as e:
+        return [], f"DuckDuckGo hatası: {e}"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_bing(query, max_results=15):
+    url = f"https://www.bing.com/search?q={quote_plus(query)}&setlang=en-us"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        results = []
+        for li in soup.select("li.b_algo"):
+            a = li.select_one("h2 a")
+            p = li.select_one("p")
+            if a:
+                results.append({
+                    "title": a.get_text(" ", strip=True),
+                    "url": a.get("href", ""),
+                    "snippet": p.get_text(" ", strip=True) if p else ""
+                })
+        return results[:max_results], None
+    except Exception as e:
+        return [], f"Bing hatası: {e}"
 
 
 # =========================================================
@@ -310,176 +274,237 @@ if "leads" not in st.session_state:
         "Adres", "Kaynak", "Öncelik", "Durum", "Son Temas"
     ])
 
+# =========================================================
+# BAŞLIK VE SEKMELER
+# =========================================================
 st.title("🇸🇾 SURİYE İÇİ KOBİ ALICI SİSTEMİ")
 st.caption(
-    "Doğrudan Suriye sınırları içindeki (Şam, Halep, Humus, Lazkiye, Hama, Tartus, İdlib, Deraa) "
-    "toptancı, ithalatçı, distribütör ve KOBİ'lere odaklanır. API anahtarı gerektirmez; "
-    "otomatik Arapça/Türkçe WhatsApp ve e-posta temasları hazırlar."
+    "SyriaYP işletme dizini ve DuckDuckGo/Bing arama motoru üzerinden Suriye içi toptancı, ithalatçı ve KOBİ'leri bulur. "
+    "Telefonlar +963 formatına çevrilir; Arapça/Türkçe otomatik mesaj ve WhatsApp/e-posta bağlantıları üretilir."
 )
 
-tab_find, tab_import, tab_outreach, tab_official, tab_report = st.tabs([
-    "🔍 Suriye İçi Otomatik Tara",
-    "📥 Toplu Yapıştır / Liste Yükle",
+tab_syriayp, tab_search, tab_import, tab_outreach, tab_report = st.tabs([
+    "🔍 SyriaYP Dizini Tara",
+    "🌐 Arama Motoru (DDG/Bing)",
+    "📥 Toplu Yapıştır / Yükle",
     "📱 Otomatik WhatsApp & E-posta",
-    "🏛️ Ticaret Odaları & Resmi Yazılar",
     "📁 Takip & Rapor"
 ])
 
 # =========================================================
-# TAB 1 — SURİYE İÇİ OTOMATİK TARAMA
+# TAB 1 — SYRIAYP DİZİNİ TARAMA
 # =========================================================
-with tab_find:
-    st.header("Suriye Şehirlerinde Toptancı ve KOBİ Tara (Anahtarsız)")
+with tab_syriayp:
+    st.header("SyriaYP İşletme Dizini (İthalat/İhracat, Toptan, Ticaret)")
     st.info(
-        "OpenStreetMap Overpass API (yedek sunucularla) ve engellenirse otomatik Nominatim yedeği kullanılır. "
-        "Türkiye'deki zincir marketler ve perakende dükkanlar filtrelenir."
+        "SyriaYP, Suriye'nin en büyük işletme dizinidir (188.000+ kayıt). "
+        "Kategori sayfalarında firma adı, adres ve telefon görünür; e-postalar çoğunlukla üyelik arkasındadır. "
+        "Cloudflare engeli (403) alırsanız 2. sekmedeki arama motoru yedeğini kullanın."
     )
 
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns(3)
     with c1:
-        selected_city = st.selectbox("Suriye Şehri", list(SYRIA_CITIES.keys()), index=0)
-        keywords = st.text_input(
-            "Anahtar kelimeler (virgülle ayırın; boş bırakırsanız tüm ticari kayıtlar gelir)",
-            value="تجارة, جملة, استيراد, تصدير, مكتب, wholesale, import, export, trade, industrial"
-        )
+        cat_label = st.selectbox("Kategori", list(SYRIAYP_CATEGORIES.keys()))
     with c2:
+        pages = st.slider("Taranacak sayfa sayısı", 1, 5, 2)
+    with c3:
         max_res = st.slider("Maksimum kayıt", 20, 100, 60)
-        st.caption("Öneri: Şam, Halep veya Humus'ta anahtar kelimeleri geniş tutun veya boş bırakın.")
 
-    if st.button("🚀 Seçili Suriye Şehrini Tara", type="primary", use_container_width=True):
-        with st.spinner(f"{selected_city} taranıyor..."):
-            records, note_or_err = fetch_syria_osm_leads(selected_city, keywords, max_res)
+    if st.button("🚀 SyriaYP Kategorisini Tara", type="primary", use_container_width=True):
+        slug = SYRIAYP_CATEGORIES[cat_label]
+        with st.spinner(f"{cat_label} taranıyor..."):
+            records, errs = fetch_syriayp_pages(slug, pages, max_res)
+
+        if errs:
+            for e in errs:
+                st.warning(e)
 
         if not records:
-            st.error(note_or_err)
+            st.warning(
+                "Kayıt dönmedi. SyriaYP Cloudflare tarafından engellenmiş olabilir (403). "
+                "Aşağıdaki 'Arama Motoru' sekmesinden DuckDuckGo/Bing ile devam edin."
+            )
         else:
-            if note_or_err:
-                st.warning(note_or_err)
             df_new = pd.DataFrame(records)
             combined = pd.concat([st.session_state["leads"], df_new], ignore_index=True)
             combined = combined.drop_duplicates(subset=["Firma", "Telefon", "Adres"])
             combined["Öncelik"] = combined.apply(score_lead, axis=1)
             st.session_state["leads"] = combined
-            st.success(f"{len(df_new)} Suriyeli KOBİ kaydı bulundu. Toplam havuz: {len(combined)}")
+            st.success(f"{len(df_new)} kayıt bulundu. Toplam havuz: {len(combined)}")
 
     st.subheader("Mevcut Suriye KOBİ Havuzu")
     st.dataframe(st.session_state["leads"], use_container_width=True) # app.py - PARÇA 2 (1. Parçanın hemen altına yapıştırın)
 
 # =========================================================
-# TAB 2 — TOPLU YAPIŞTIR / LİSTE YÜKLE
+# TAB 2 — ARAMA MOTORU (DuckDuckGo / Bing)
 # =========================================================
-with tab_import:
-    st.header("Suriye İşletme Dizinlerinden Liste Yükle veya Toplu Yapıştır")
+with tab_search:
+    st.header("Arama Motoru ile Suriyeli İthalatçı / Toptancı Bulma")
     st.caption(
-        "SyriaYP (syriayp.com), companydata.com, Şam/Halep/Humus Ticaret Odası listeleri veya "
-        "WhatsApp/Facebook gruplarından kopyaladığınız metinleri yapıştırın. Telefonlar +963 formatına çevrilir."
+        "DuckDuckGo Lite veya Bing üzerinden Arapça/İngilizce sorgular atarak SyriaYP dışındaki "
+        "firma sayfalarını, dizinleri ve ticari profilleri bulur. Sonuçlardan firma adı, telefon ve şehir çıkarılır."
     )
 
-    st.subheader("A) Serbest Metin / Liste Yapıştırma")
-    raw_text = st.text_area(
-        "Her satıra bir firma veya ham liste:",
-        height=180,
-        placeholder="Örnek:\nشركة النور للتجارة - 0933123456 - حلب - info@alnour.sy\nمؤسسة الشام للاستيراد - 0112233445 - دمشق"
-    )
-    default_city_parse = st.selectbox(
-        "Metinde şehir yoksa varsayılan şehir:",
-        ["Şam", "Halep", "Humus", "Lazkiye", "Hama", "Tartus", "İdlib", "Deraa"],
-        index=0
-    )
+    c1, c2, c3 = st.columns([2, 1, 1])
+    with c1:
+        engine = st.selectbox("Arama Motoru", ["DuckDuckGo Lite", "Bing"])
+        base_query = st.text_input(
+            "Temel sorgu (şehir ve sektör eklenir)",
+            value="import export trading company"
+        )
+    with c2:
+        city_query = st.selectbox(
+            "Hedef Şehir",
+            ["Damascus", "Aleppo", "Homs", "Latakia", "Hama", "Tartus", "Idlib", "Daraa"]
+        )
+    with c3:
+        max_search = st.slider("Sonuç sayısı", 5, 25, 15)
 
-    if st.button("📥 Yapıştırılan Metni Ayrıştır ve Sisteme Ekle"):
-        if not raw_text.strip():
-            st.warning("Lütfen metin yapıştırın.")
+    full_query = f"{base_query} {city_query} Syria"
+    st.code(f"Oluşturulan sorgu: {full_query}", language=None)
+
+    if st.button("🌐 Arama Motorunda Tara", type="primary", use_container_width=True):
+        with st.spinner(f"{engine} taranıyor..."):
+            if engine == "DuckDuckGo Lite":
+                results, err = fetch_duckduckgo(full_query, max_search)
+            else:
+                results, err = fetch_bing(full_query, max_search)
+
+        if err:
+            st.error(err)
+        elif not results:
+            st.warning("Sonuç dönmedi. Sorguyu değiştirip tekrar deneyin.")
         else:
-            parsed_rows = []
-            for line in raw_text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                email_match = re.search(r"[\w\.-]+@[\w\.-]+\.\w+", line)
+            rows = []
+            for r in results:
+                title = r.get("title", "")
+                snippet = r.get("snippet", "")
+                url = r.get("url", "")
+                combined_text = f"{title} {snippet}"
+
+                # Telefon yakala
+                phone_match = re.search(r"(\+?963[\d\s\-]{7,}|00963[\d\s\-]{7,}|(?:0)?\d{1,2}[\-\s]\d{6,8})", combined_text)
+                phone = normalize_phone_sy(phone_match.group(0)) if phone_match else ""
+
+                # E-posta yakala
+                email_match = re.search(r"[\w\.-]+@[\w\.-]+\.\w+", combined_text)
                 email = email_match.group(0) if email_match else ""
-                phone_match = re.search(r"(\+?963|00963|0)?\d[\d\s\-]{6,14}\d", line)
-                phone_raw = phone_match.group(0) if phone_match else ""
-                phone = normalize_phone_sy(phone_raw)
 
-                city = default_city_parse
-                city_keywords = {
-                    "Şam": ["دمشق", "damascus", "şam"],
-                    "Halep": ["حلب", "aleppo", "halep"],
-                    "Humus": ["حمص", "homs", "humus"],
-                    "Lazkiye": ["اللاذقية", "latakia", "lazkiye"],
-                    "Hama": ["حماة", "hama"],
-                    "Tartus": ["طرطوس", "tartus"],
-                    "İdlib": ["إدلب", "idlib"],
-                    "Deraa": ["درعا", "dera", "deraa"]
-                }
-                for cname, keys in city_keywords.items():
-                    if any(k in line.lower() for k in keys):
-                        city = cname
-                        break
+                city = detect_city(combined_text)
 
-                name = line
-                if email:
-                    name = name.replace(email, "")
-                if phone_raw:
-                    name = name.replace(phone_raw, "")
-                name = re.sub(r"[-|,;/]+", " ", name).strip()
-                if not name:
-                    name = f"Suriye Firması {len(parsed_rows)+1}"
-                if any(ex in name.lower() for ex in EXCLUDE_NAMES):
+                # Firma adı: başlıktan temizle
+                firm_name = re.sub(r"[-|–].*", "", title).strip()
+                if not firm_name:
+                    firm_name = title[:60]
+
+                if any(ex in firm_name.lower() for ex in EXCLUDE_NAMES):
                     continue
 
-                parsed_rows.append({
-                    "Firma": name,
+                rows.append({
+                    "Firma": firm_name,
                     "Şehir": city,
-                    "Kategori": "SyriaYP / Dizin KOBİ",
+                    "Kategori": "Arama Motoru Sonucu",
                     "Telefon": phone,
                     "E-posta": email,
-                    "Web Sitesi": "",
+                    "Web Sitesi": url,
                     "Adres": city + ", Suriye",
-                    "Kaynak": "Toplu Yapıştırma / Dizin",
+                    "Kaynak": f"{engine}: {full_query}",
                     "Öncelik": 0,
                     "Durum": "Yeni",
                     "Son Temas": ""
                 })
 
-            if parsed_rows:
-                df_p = pd.DataFrame(parsed_rows)
+            if rows:
+                df_res = pd.DataFrame(rows)
+                combined = pd.concat([st.session_state["leads"], df_res], ignore_index=True)
+                combined = combined.drop_duplicates(subset=["Firma", "Telefon", "Web Sitesi"])
+                combined["Öncelik"] = combined.apply(score_lead, axis=1)
+                st.session_state["leads"] = combined
+                st.success(f"{len(df_res)} sonuç işlendi. Toplam havuz: {len(combined)}")
+            else:
+                st.warning("Sonuçlardan firma bilgisi çıkarılamadı.")
+
+    st.subheader("Mevcut Havuz")
+    st.dataframe(st.session_state["leads"], use_container_width=True)
+
+# =========================================================
+# TAB 3 — TOPLU YAPIŞTIR / LİSTE YÜKLE
+# =========================================================
+with tab_import:
+    st.header("Hazır Listeleri veya Kopyalanan Metinleri Sisteme Aktar")
+    st.caption("SyriaYP sayfalarından kopyaladığınız metinleri, ticaret odası listelerini veya CSV/Excel dosyalarını yükleyin.")
+
+    raw_text = st.text_area(
+        "Her satıra bir firma (Firma, telefon, şehir, e-posta içerebilir):",
+        height=160,
+        placeholder="Örnek:\nشركة النور للتجارة - 0933123456 - حلب - info@alnour.sy\nAl-Mimas Trading, +963 944 123 456, Homs"
+    )
+    default_city = st.selectbox("Varsayılan şehir", ["Şam", "Halep", "Humus", "Lazkiye", "Hama", "Tartus", "İdlib", "Deraa"])
+
+    if st.button("📥 Yapıştırılan Metni Ayrıştır"):
+        if not raw_text.strip():
+            st.warning("Metin yapıştırın.")
+        else:
+            parsed = []
+            for line in raw_text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                email_m = re.search(r"[\w\.-]+@[\w\.-]+\.\w+", line)
+                email = email_m.group(0) if email_m else ""
+                phone_m = re.search(r"(\+?963|00963|0)?\d[\d\s\-]{6,14}\d", line)
+                phone_raw = phone_m.group(0) if phone_m else ""
+                phone = normalize_phone_sy(phone_raw)
+
+                name = line
+                if email: name = name.replace(email, "")
+                if phone_raw: name = name.replace(phone_raw, "")
+                name = re.sub(r"[-|,;/]+", " ", name).strip() or f"Suriye Firması {len(parsed)+1}"
+                if any(ex in name.lower() for ex in EXCLUDE_NAMES):
+                    continue
+
+                parsed.append({
+                    "Firma": name,
+                    "Şehir": detect_city(line) if detect_city(line) != "Suriye" else default_city,
+                    "Kategori": "Toplu Yapıştırma",
+                    "Telefon": phone,
+                    "E-posta": email,
+                    "Web Sitesi": "",
+                    "Adres": default_city + ", Suriye",
+                    "Kaynak": "Toplu Yapıştırma",
+                    "Öncelik": 0,
+                    "Durum": "Yeni",
+                    "Son Temas": ""
+                })
+
+            if parsed:
+                df_p = pd.DataFrame(parsed)
                 combined = pd.concat([st.session_state["leads"], df_p], ignore_index=True)
                 combined = combined.drop_duplicates(subset=["Firma", "Telefon", "E-posta"])
                 combined["Öncelik"] = combined.apply(score_lead, axis=1)
                 st.session_state["leads"] = combined
-                st.success(f"{len(parsed_rows)} satır eklendi. Toplam havuz: {len(combined)}")
-            else:
-                st.warning("Ayrıştırılabilir satır bulunamadı.")
+                st.success(f"{len(parsed)} satır eklendi. Toplam: {len(combined)}")
 
-    st.divider()
-    st.subheader("B) CSV / Excel Dosyası Yükle")
-    uploaded = st.file_uploader("CSV veya Excel dosyası", type=["csv", "xlsx"])
+    uploaded = st.file_uploader("CSV / Excel Yükle", type=["csv", "xlsx"])
     if uploaded:
         try:
             df_in = pd.read_csv(uploaded) if uploaded.name.endswith(".csv") else pd.read_excel(uploaded)
             cols = list(df_in.columns)
-            c1, c2, c3, c4 = st.columns(4)
-            col_firm = c1.selectbox("Firma Sütunu", cols, index=0)
-            col_phone = c2.selectbox("Telefon Sütunu", ["Yok"] + cols, index=min(1, len(cols)))
-            col_email = c3.selectbox("E-posta Sütunu", ["Yok"] + cols)
-            col_city = c4.selectbox("Şehir Sütunu", ["Yok"] + cols)
-
+            c1, c2, c3 = st.columns(3)
+            col_f = c1.selectbox("Firma Sütunu", cols, index=0)
+            col_p = c2.selectbox("Telefon Sütunu", ["Yok"] + cols, index=min(1, len(cols)))
+            col_e = c3.selectbox("E-posta Sütunu", ["Yok"] + cols)
             if st.button("📥 Dosyayı İçe Aktar"):
                 rows = []
                 for _, r in df_in.iterrows():
-                    phone_val = r.get(col_phone, "") if col_phone != "Yok" else ""
-                    email_val = str(r.get(col_email, "")).strip() if col_email != "Yok" else ""
-                    city_val = str(r.get(col_city, default_city_parse)).strip() if col_city != "Yok" else default_city_parse
                     rows.append({
-                        "Firma": str(r.get(col_firm, "")).strip(),
-                        "Şehir": city_val,
-                        "Kategori": "Yüklenen Dizin KOBİ",
-                        "Telefon": normalize_phone_sy(phone_val),
-                        "E-posta": email_val,
+                        "Firma": str(r.get(col_f, "")).strip(),
+                        "Şehir": default_city,
+                        "Kategori": "Dosya Yükleme",
+                        "Telefon": normalize_phone_sy(r.get(col_p, "") if col_p != "Yok" else ""),
+                        "E-posta": str(r.get(col_e, "")).strip() if col_e != "Yok" else "",
                         "Web Sitesi": "",
-                        "Adres": city_val + ", Suriye",
+                        "Adres": default_city + ", Suriye",
                         "Kaynak": f"Dosya: {uploaded.name}",
                         "Öncelik": 0,
                         "Durum": "Yeni",
@@ -490,15 +515,16 @@ with tab_import:
                 combined = combined.drop_duplicates(subset=["Firma", "Telefon", "E-posta"])
                 combined["Öncelik"] = combined.apply(score_lead, axis=1)
                 st.session_state["leads"] = combined
-                st.success(f"Dosyadan {len(df_norm)} kayıt eklendi. Toplam: {len(combined)}")
+                st.success(f"{len(df_norm)} kayıt eklendi. Toplam: {len(combined)}")
         except Exception as e:
             st.error(f"Dosya okunamadı: {e}")
 
 # =========================================================
-# TAB 3 — OTOMATİK WHATSAPP & E-POSTA MOTORU
+# TAB 4 — OTOMATİK WHATSAPP & E-POSTA
 # =========================================================
 with tab_outreach:
     st.header("Otomatik Arapça / Türkçe Mesaj ve Gönderim Merkezi")
+
     c1, c2, c3 = st.columns(3)
     with c1:
         my_name = st.text_input("Adınız Soyadınız", value="Ahmet Yılmaz", key="my_name")
@@ -541,23 +567,23 @@ with tab_outreach:
         )
 
         st.divider()
-        st.subheader("📧 Toplu Otomatik E-posta Gönderimi (SMTP)")
-        with st.expander("SMTP Ayarlarını Aç ve E-posta Gönder"):
+        st.subheader("📧 Toplu Otomatik E-posta (SMTP)")
+        with st.expander("SMTP Ayarlarını Aç"):
             sc1, sc2, sc3 = st.columns(3)
             smtp_host = sc1.text_input("SMTP Sunucu", value="smtp.gmail.com")
             smtp_port = sc2.number_input("Port", value=587)
             smtp_user = sc3.text_input("Gönderen E-posta")
-            smtp_pass = st.text_input("Uygulama Şifresi (App Password)", type="password")
+            smtp_pass = st.text_input("Uygulama Şifresi", type="password")
             send_lang = st.radio("E-posta Dili", ["Arapça", "Türkçe"], horizontal=True)
 
             valid_emails = leads_df[leads_df["E-posta"].astype(str).str.contains("@", na=False)]
-            st.write(f"Geçerli e-posta adresi olan firma sayısı: **{len(valid_emails)}**")
+            st.write(f"Geçerli e-posta adresi olan firma: **{len(valid_emails)}**")
 
-            if st.button("🚀 Seçili Firmalara Otomatik E-posta Gönder"):
+            if st.button("🚀 Seçili Firmalara E-posta Gönder"):
                 if not (smtp_user and smtp_pass):
-                    st.warning("Gönderen e-posta ve uygulama şifresi gerekli.")
+                    st.warning("E-posta ve şifre gerekli.")
                 elif valid_emails.empty:
-                    st.warning("Listede geçerli e-posta adresi bulunmuyor.")
+                    st.warning("Geçerli e-posta yok.")
                 else:
                     sent = 0
                     for _, row in valid_emails.iterrows():
@@ -577,47 +603,9 @@ with tab_outreach:
                         except Exception as ex:
                             st.error(f"{row['E-posta']} gönderilemedi: {ex}")
                     if sent:
-                        st.success(f"{sent} firmaya otomatik e-posta gönderildi.")
+                        st.success(f"{sent} firmaya e-posta gönderildi.")
     else:
-        st.info("Önce 1. veya 2. sekmeden Suriye içi firma listesi ekleyin.")
-
-# =========================================================
-# TAB 4 — TİCARET ODALARI & RESMİ YAZILAR
-# =========================================================
-with tab_official:
-    st.header("Suriye Ticaret Odaları ve Müşavirlik İçin Hazır Talep Yazıları")
-
-    my_name_v = st.session_state.get("my_name", "Ahmet Yılmaz")
-    my_firm_v = st.session_state.get("my_firm", "Örnek İhracat A.Ş.")
-    product_tr_v = st.session_state.get("product_tr", "gıda ambalajı ve ambalaj malzemeleri")
-    product_ar_v = st.session_state.get("product_ar", "مواد التغليف والتعبئة")
-
-    ar_official = (
-        f"تحية طيبة،\n\n"
-        f"نحن شركة {my_firm_v} في تركيا، نعمل في مجال {product_ar_v}. "
-        f"نرجو تزويدنا بقائمة تواصل للشركات الصغيرة والمتوسطة العاملة في مجال الاستيراد والتوزيع بالجملة في سوريا (دمشق، حلب، حمص).\n\n"
-        f"مع خالص التقدير،\n{my_name_v}"
-    )
-    tr_official = (
-        f"Sayın Yetkili,\n\n"
-        f"Türkiye merkezli {my_firm_v} firması olarak {product_tr_v} alanında faaliyet gösteriyoruz. "
-        f"Suriye içinde (Şam, Halep, Humus) ithalat ve toptan dağıtım yapan küçük ve orta ölçekli üyelerinizin iletişim listesini paylaşabilir misiniz?\n\n"
-        f"Saygılarımızla,\n{my_name_v}"
-    )
-
-    st.subheader("Arapça Taslak")
-    st.code(ar_official, language=None)
-    st.subheader("Türkçe Taslak")
-    st.code(tr_official, language=None)
-
-    st.subheader("Doğrudan İletişim Kurulacak Kurumlar")
-    st.markdown("""
-- **Suriye Ticaret Odaları Federasyonu:** https://fedcommsyr.sy
-- **Şam Ticaret Odası:** info@dcc.sy · +963 11 9935
-- **Halep Ticaret Odası:** aleppochambercom@gmail.com · +963 960 609 200
-- **Humus Ticaret Odası:** https://homschamber.com
-- **T.C. Şam Ticaret Müşavirliği:** sam@ticaret.gov.tr · +963 936 101 152
-""")
+        st.info("Önce 1., 2. veya 3. sekmeden firma listesi ekleyin.")
 
 # =========================================================
 # TAB 5 — TAKİP & RAPOR
@@ -638,9 +626,9 @@ with tab_report:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("suriye_kobi_listesi.csv", edited.to_csv(index=False).encode("utf-8-sig"))
         st.download_button(
-            "⬇️ TÜM SURİYE KOBİ LİSTESİNİ İNDİR (ZIP)",
+            "⬇️ TÜM LİSTEYİ İNDİR (ZIP)",
             data=buf.getvalue(),
-            file_name="suriye_ici_kobi_arastirma.zip",
+            file_name="suriye_kobi_arastirma.zip",
             mime="application/zip",
             use_container_width=True
         )
@@ -649,4 +637,4 @@ with tab_report:
             st.session_state["leads"] = pd.DataFrame(columns=st.session_state["leads"].columns)
             st.rerun()
     else:
-        st.info("Henüz kayıt yok. 1. sekmeden Suriye şehirlerini tarayın veya 2. sekmeden liste yükleyin.")
+        st.info("Henüz kayıt yok. 1. sekmeden SyriaYP'yi veya 2. sekmeden arama motorunu tarayın.")
