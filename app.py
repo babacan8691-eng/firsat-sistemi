@@ -1,374 +1,381 @@
 # app.py
-# Fırsat Sistemi | Irak Niş Ürün ve KOBİ Odaklı Araştırma + Akıllı Alıcı Radarı (Düzeltilmiş)
+# Suriye & Sınır KOBİ Otomatik Alıcı Bulma ve Temas Sistemi
 
 import streamlit as st
 import pandas as pd
 import requests
-import plotly.express as px
 import re
 import io
 import zipfile
+from urllib.parse import quote
 from datetime import date
 
-st.set_page_config(page_title="Fırsat Sistemi | Irak Pazarı", page_icon="🎯", layout="wide")
+st.set_page_config(page_title="Suriye KOBİ Alıcı Sistemi", page_icon="🤝", layout="wide")
 
-API_URL = "https://comtradeapi.un.org/public/v1/preview/C/A/HS"
-IRAQ_CODE, TURKEY_CODE, WORLD_CODE = 368, 792, 0
+# =========================================================
+# GERÇEK APIFY ACTOR (Google Maps Scraper)
+# =========================================================
+APIFY_GMAPS_ACTOR = "compass~crawler-google-places"
+APIFY_URL = f"https://api.apify.com/v2/acts/{APIFY_GMAPS_ACTOR}/run-sync-get-dataset-items"
 
 # =========================================================
 # YARDIMCI FONKSİYONLAR
 # =========================================================
 
-def money(v):
-    return "Veri yok" if v is None else f"${v:,.0f}"
+def normalize_phone(raw_phone, default_country_code="963"):
+    """
+    Telefonu uluslararası formata çevirir: +963..., +90...
+    Suriye (963) ve Türkiye (90) varsayılan desteklenir.
+    """
+    if not raw_phone:
+        return ""
+    digits = re.sub(r"\D", "", str(raw_phone))
+    if not digits:
+        return ""
 
-def safe_sum(df, col):
-    if df.empty or col not in df.columns: return None
-    vals = pd.to_numeric(df[col], errors="coerce").dropna()
-    return float(vals.sum()) if not vals.empty else None
+    # Türkiye numaraları
+    if digits.startswith("90") and len(digits) >= 12:
+        return "+" + digits
+    if digits.startswith("0") and len(digits) == 11 and digits[1] == "5":
+        return "+90" + digits[1:]
+    if len(digits) == 10 and digits.startswith("5"):
+        return "+90" + digits
 
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_trade_data(reporter, year, hs, flow, partner=None):
-    params = {"reporterCode": reporter, "period": year, "cmdCode": hs, "flowCode": flow}
-    if partner is not None: params["partnerCode"] = partner
-    r = requests.get(API_URL, params=params, timeout=40)
-    r.raise_for_status()
-    res = r.json()
-    if res.get("error"): raise ValueError(res["error"])
-    rows = res.get("data", [])
-    if not rows: return pd.DataFrame()
-    df = pd.DataFrame(rows)
-    for c in ["primaryValue", "netWgt", "qty", "grossWgt", "partnerCode"]:
-        if c in df.columns: df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df
+    # Suriye numaraları (varsayılan)
+    if digits.startswith("963"):
+        return "+" + digits
+    if digits.startswith("00963"):
+        return "+" + digits[2:]
+    if digits.startswith("0") and default_country_code == "963":
+        return "+963" + digits[1:]
+    if default_country_code == "963" and len(digits) >= 8:
+        return "+963" + digits
 
-def show_download(df, name):
-    if df is not None and not df.empty:
-        st.download_button("⬇️ CSV indir", df.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=name, mime="text/csv", key=f"dl_{name}_{len(df)}")
+    return "+" + digits
 
-def get_state_df(key, cols):
-    if key not in st.session_state or st.session_state[key] is None:
-        st.session_state[key] = pd.DataFrame(columns=cols)
-    return st.session_state[key]
 
-def editable_table(state_key, cols, editor_key):
-    cur = get_state_df(state_key, cols)
-    ed = st.data_editor(cur, num_rows="dynamic", use_container_width=True, key=editor_key,
-                        column_config={c: st.column_config.TextColumn(c) for c in cols})
-    st.session_state[state_key] = ed
-    return ed
+def build_wa_link(phone, message):
+    if not phone:
+        return ""
+    clean = re.sub(r"\D", "", phone)
+    if not clean:
+        return ""
+    return f"https://wa.me/{clean}?text={quote(message)}"
 
-def extract_field(item, keys, default="-"):
-    for k in keys:
-        if k in item and item[k] not in [None, "", []]:
-            val = item[k]
-            if isinstance(val, (dict, list)): val = str(val)
-            return str(val)
-    return default
 
-# =========================================================
-# AKILLI EŞLEŞTİRME MOTORU (Hassas)
-# =========================================================
+def generate_arabic_intro(my_name, my_company, product, city="", custom_pitch=""):
+    """
+    Suriye pazarına uygun, kısa ve saygılı Arapça ilk temas mesajı üretir.
+    """
+    city_part = f" في {city}" if city else ""
+    pitch = custom_pitch.strip() if custom_pitch else f"نعمل في مجال {product}"
+    return (
+        f"السلام عليكم،\n"
+        f"أنا {my_name} من شركة {my_company} في تركيا{city_part}.\n"
+        f"{pitch}.\n"
+        f"نود التعرف على شركتكم الكريمة ومناقشة إمكانية التعاون.\n"
+        f"هل يمكنني التحدث مع المسؤول عن المشتريات أو الاستيراد؟\n"
+        f"شكراً لكم."
+    )
 
-EXCLUDE_PHRASES = [
-    "school furniture", "office furniture", "complete furniture",
-    "laptop", "laptops", "computer", "printer", "printers", "toner",
-    "switchgear", "transformer", "substation", "cable", "cables",
-    "software", "network security", "sports equipment", "school equipment",
-    "vocational equipment", "cash transfer", "social registry",
-    "generator", "vehicle", "truck", "car", "machinery", "medical", "medicine"
-]
 
-def check_match(text):
-    if not text: return None
-    text_lower = str(text).lower().strip()
-    if any(ex in text_lower for ex in EXCLUDE_PHRASES): return None
-    for p in NICHE_PRODUCTS:
-        for kw in p.get("keywords", []):
-            if re.search(rf"\b{re.escape(kw)}\b", text_lower):
-                return p["Ürün"]
-    return None
+def generate_turkish_translation(my_name, my_company, product):
+    return (
+        f"Merhaba, ben Türkiye'deki {my_company} firmasından {my_name}. "
+        f"{product} alanında çalışıyoruz. Değerli firmanızı tanımak ve iş birliği imkânlarını görüşmek istiyoruz. "
+        f"Satın alma veya ithalattan sorumlu kişiyle görüşebilir miyim? Teşekkürler."
+    )
 
-def classify_source(source, title):
-    t = str(title).lower()
-    if source == "MENA İhale":
-        if any(w in t for w in ["supply of", "procurement of", "development of", "supervision"]):
-            return "Kurumsal / İhale"
-        return "Kamu Alımı"
-    return "B2B Alıcı Talebi"
-
-# =========================================================
-# OTOMATİK ALICI RADARI (APIFY) FONKSİYONLARI
-# =========================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_alibaba_rfqs(token, country_filter="Iraq"):
-    actor_id = "apt_marble~alibaba-rfq-scraper"
-    url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+def fetch_google_maps_leads(token, search_terms, location, max_places=15, language="ar"):
+    """
+    Apify Google Maps Scraper (compass~crawler-google-places) ile
+    gerçek işletme, telefon ve adres verisi çeker.
+    """
     payload = {
-        "searchTerms": [],
-        "buyerCountries": [country_filter],
-        "maxItems": 20
+        "searchStringsArray": [s.strip() for s in search_terms if s.strip()],
+        "locationQuery": location,
+        "maxCrawledPlacesPerSearch": int(max_places),
+        "language": language,
+        "skipClosedPlaces": True
     }
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=90)
+        resp = requests.post(APIFY_URL, json=payload, headers=headers, timeout=120)
         resp.raise_for_status()
-        return resp.json()
+        return resp.json(), None
     except Exception as e:
-        return [{"error": f"Alibaba RFQ çekilemedi: {e}"}]
+        return [], f"Google Maps taraması başarısız: {e}"
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_mena_tenders(token, country="Iraq"):
-    actor_id = "alfhar~mena-tenders-scraper"
-    url = f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
-    payload = {"countries": [country], "maxItems": 20}
-    headers = {"Authorization": f"Bearer {token}"}
-    try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=90)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as e:
-        return [{"error": f"MENA İhaleleri çekilemedi: {e}"}]
 
-# =========================================================
-# VERİ TANIMLARI VE BAŞLANGIÇ DURUMU
-# =========================================================
+def score_lead(row):
+    score = 0
+    if row.get("Telefon"):
+        score += 40
+    if row.get("Şehir") in ["Şam", "Halep", "Humus", "Kilis", "Gaziantep"]:
+        score += 20
+    if row.get("Web Sitesi"):
+        score += 15
+    if row.get("Kategori"):
+        score += 15
+    if row.get("Durum") in ["WhatsApp gönderildi", "Görüşme planlandı", "Numune istendi"]:
+        score += 30
+    return min(score, 100)
 
-NICHE_PRODUCTS = [
-    {"Ürün": "İşlemeli Kumaş ve Motifler", "HS": "581092", "Gerekçe": "Hafif, yüksek katma değer; konfeksiyon atölyelerine küçük partilerle satış.", "Kanıt": "Irak ithalatı 41,1M$; ana alıcılar konfeksiyon/ev tekstili üreticileri.", "Rakip": "Çin, Türkiye", "keywords": ["embroidered fabric", "embroidery", "lace fabric", "guipure", "textile motif", "embroidered"]},
-    {"Ürün": "Kadın Çorabı (Modesty Odaklı)", "HS": "6115", "Gerekçe": "Pazarın %85-95'i ithal; orta segment ve özel etiketli ürünlerde boşluk.", "Kanıt": "Çin %83, Türkiye %9 pay.", "Rakip": "Çin, İran", "keywords": ["women socks", "socks", "stockings", "hosiery", "tights", "knee high"]},
-    {"Ürün": "Şal, Eşarp ve Örgü Tekstiller", "HS": "6117", "Gerekçe": "Türkiye'nin %9,4 pay ile ikinci tedarikçi olduğu alan. Hacim küçük, değer yüksek.", "Kanıt": "Dijital/sosyal ticaret perakendenin %5-12'si ve büyüyor.", "Rakip": "Çin", "keywords": ["scarf", "shawl", "hijab", "chiffon scarf", "pashmina", "knitted wrap"]},
-    {"Ürün": "Kapitone Tekstil Ürünleri", "HS": "5810", "Gerekçe": "Mobilya ve otel yatırımlarıyla talep artıyor.", "Kanıt": "Erbil/Bağdat'ta inşaat ve otel yatırımları.", "Rakip": "Çin", "keywords": ["quilted fabric", "quilted textile", "quilted", "mattress pad", "bedding textile"]},
-    {"Ürün": "Ambalajlı Şekerleme / Çikolata", "HS": "170490", "Gerekçe": "Ramazan/bayram dönemlerinde kutulu/hediyelik seriler.", "Kanıt": "Gıdada PSI zorunlu; etiketleme kuralları net.", "Rakip": "İran, BAE", "keywords": ["confectionery", "chocolate", "candy", "wafer", "sweets", "packaged sweets"]},
-    {"Ürün": "İşlenmiş Doğal Taş / Mermer", "HS": "6802", "Gerekçe": "Türkiye Irak doğal taş ithalatının %70'i. Küçük projelere satış.", "Kanıt": "Küçük müteahhitler ve dekorasyon projeleri.", "Rakip": "İtalya, Çin", "keywords": ["marble slab", "granite tile", "natural stone", "travertine", "stone cladding"]},
-    {"Ürün": "Mobilya Aksesuarları / Parçaları", "HS": "940399", "Gerekçe": "Büyük mobilya yerine aksesuar/parça; düşük hacim, yüksek çeşitlilik.", "Kanıt": "Erbil/Süleymaniye'de mobilyanın büyük kısmı Türk marka.", "Rakip": "Çin, İran", "keywords": ["furniture hardware", "cabinet handle", "drawer knob", "furniture fitting", "furniture part", "sofa leg"]},
-    {"Ürün": "Küçük Ev ve Mutfak Gereçleri", "HS": "732393", "Gerekçe": "Toptancılar birkaç yüz adetlik karışık siparişlerle çalışıyor.", "Kanıt": "Erbil fuarları küçük partili alımlara uygun.", "Rakip": "Çin, İran", "keywords": ["kitchenware", "cookware", "storage container", "plastic houseware", "kitchen utensils"]}
-]
-
-def init_state():
-    defaults = {
-        "buyer_notes": [],
-        "logistics_notes": pd.DataFrame(columns=["Konu", "Güzergah", "Risk", "Önlem", "Kaynak"]),
-        "niche_notes": pd.DataFrame(columns=["Ürün", "HS", "Aksiyon", "Kanıt Durumu", "Not"]),
-        "manuel_firsatlar": [],
-        "radar_matched": pd.DataFrame(),
-        "radar_other": pd.DataFrame(),
-        "research_errors": []
-    }
-    for k, v in defaults.items():
-        if k not in st.session_state: st.session_state[k] = v
-
-init_state()
 
 # =========================================================
-# ARAYÜZ BAŞLIĞI
+# SESSION STATE
 # =========================================================
-st.title("🎯 IRAQ NICHE MARKET RESEARCH")
-st.subheader("KOBİ Odaklı Niş Ürün ve Akıllı Alıcı Araştırma Sistemi")
-st.caption("Ticaret verisi UN Comtrade'den canlı çekilir. Alıcı Radarı, ürünlerinizle eşleşen talepleri hassas filtrelerle tespit eder.")
 
-tab_discover, tab_radar, tab_trade, tab_logistics, tab_buyer, tab_report = st.tabs([
-    "🎯 Niş Ürün Keşfi",
-    "📡 Alıcı Radarı & Sinyal",
-    "📊 Ticaret Verisi",
-    "🚚 Lojistik",
-    "🤝 Alıcı Notları",
-    "📁 Rapor & İndir"
+if "leads" not in st.session_state:
+    st.session_state["leads"] = pd.DataFrame(columns=[
+        "Firma", "Şehir", "Ülke", "Kategori", "Telefon", "Web Sitesi",
+        "Adres", "Kaynak", "Öncelik", "Durum", "Not", "Son Temas"
+    ])
+
+if "outreach_log" not in st.session_state:
+    st.session_state["outreach_log"] = []
+
+# =========================================================
+# ARAYÜZ
+# =========================================================
+
+st.title("🤝 SURİYE & SINIR KOBİ ALICI SİSTEMİ")
+st.caption("Türkiye'ye doğrudan erişimi olmayan Suriyeli KOBİ'leri bulma, normalize etme, skorlama ve Arapça WhatsApp/Resmi kanal temaslarını otomatik üretme sistemi.")
+
+tab_find, tab_import, tab_outreach, tab_official, tab_report = st.tabs([
+    "🔍 Otomatik İşletme Bul (Google Maps)",
+    "📥 Liste Yükle & Normalleştir",
+    "📱 WhatsApp / Arapça Temas Motoru",
+    "🏛️ Resmi Kanal Talep Yazıları",
+    "📁 Takip & Rapor"
 ])
 
 # =========================================================
-# TAB 1 — NİŞ ÜRÜN KEŞFİ
+# TAB 1 — OTOMATİK İŞLETME BULMA (APIFY GOOGLE MAPS)
 # =========================================================
-with tab_discover:
-    st.header("KOBİ'ler için niş ürün adayları")
-    st.info("Aşağıdaki adaylar; düşük MOQ, düşük navlun ve yüksek marj kriterlerine göre seçilmiştir. Eşleştirme motoru bu ürünlerin İngilizce anahtar kelimelerini kullanır.")
-    for i, p in enumerate(NICHE_PRODUCTS):
-        with st.expander(f"{i+1}. {p['Ürün']} (HS: {p['HS']})"):
-            st.write(f"**Gerekçe:** {p['Gerekçe']}")
-            st.write(f"**Kanıt:** {p['Kanıt']}")
-            st.write(f"**Rakip:** {p['Rakip']}")
-            st.caption(f"Eşleşme anahtar kelimeleri: {', '.join(p['keywords'])}")
-    st.divider()
-    st.subheader("Niş ürün aksiyon takibi")
-    editable_table("niche_notes", list(st.session_state["niche_notes"].columns), "niche_editor")
+with tab_find:
+    st.header("Google Maps üzerinden Suriyeli / Sınır KOBİ'lerini Tara")
+    st.info(
+        "Apify üzerindeki gerçek 'Google Maps Scraper' (compass~crawler-google-places) Actor'ü kullanılır. "
+        "Suriye içinde ve Kilis/Gaziantep'te Arapça veya Türkçe sektör terimleriyle işletme, telefon ve adres çekebilirsiniz. "
+        "Suriye içi harita verileri bölgeye göre sınırlı olabilir; Kilis/Gaziantep sonuçları daha yoğun döner."
+    )
 
-# =========================================================
-# TAB 2 — ALICI RADARI & SİNYAL
-# =========================================================
-with tab_radar:
-    st.header("📡 Canlı Alıcı Radarı ve Eşleştirme Sinyali")
-    st.markdown("Sistem, çekilen talepleri **Niş Ürün Keşfi** sekmesindeki ürünlerle karşılaştırır. Okul mobilyası, bilgisayar, trafo gibi büyük kurumsal ihaleler otomatik olarak dışlanır.")
-
-    token_input = st.text_input("Apify API Token (Gizli tutulur)", type="password", help="console.apify.com → Settings → API & Integrations bölümünden alın.")
-
+    token = st.text_input("Apify API Token", type="password", key="apify_token")
     c1, c2 = st.columns(2)
-    with c1: use_alibaba = st.checkbox("Alibaba RFQ (Irak) Taranacak", value=True)
-    with c2: use_mena = st.checkbox("MENA İhaleleri (Irak) Taranacak", value=True)
+    with c1:
+        search_terms = st.text_input(
+            "Aranacak sektör / işletme terimleri (virgülle ayırın)",
+            value="مواد غذائية بالجملة, تاجر جملة, استيراد وتصدير"
+        )
+        location = st.text_input(
+            "Konum (Şehir / Ülke)",
+            value="Damascus, Syria"
+        )
+    with c2:
+        max_places = st.slider("Maksimum kayıt", 5, 50, 15)
+        lang = st.selectbox("Dil", ["ar", "tr", "en"], index=0)
 
-    if st.button("🚀 Radarı Başlat ve Eşleştir", type="primary", use_container_width=True):
-        if not token_input:
-            st.warning("Lütfen Apify API Token'ınızı girin.")
+    if st.button("🚀 Google Maps Tara ve Sisteme Ekle", type="primary", use_container_width=True):
+        if not token:
+            st.warning("Apify API Token girin.")
         else:
-            all_results = []
-            raw_samples = []
-
-            if use_alibaba:
-                with st.spinner("Alibaba RFQ taranıyor..."):
-                    rfqs = fetch_alibaba_rfqs(token_input)
-                    if rfqs:
-                        raw_samples.append(("Alibaba", rfqs[0]))
-                    for r in rfqs:
-                        if "error" in r: st.error(r["error"])
-                        else:
-                            all_results.append({
-                                "Kaynak": "Alibaba RFQ",
-                                "Talep / İhale": extract_field(r, ["title", "productName", "name", "description"]),
-                                "Miktar": extract_field(r, ["quantity", "qty", "amount"]),
-                                "Ülke": extract_field(r, ["country", "buyerCountry", "countryName"], "Iraq"),
-                                "Son Teklif": extract_field(r, ["closingDate", "deadline", "endDate"]),
-                                "Alıcı / Kurum": extract_field(r, ["buyerName", "company", "organization"]),
-                                "Link": extract_field(r, ["url", "link", "detailUrl"]),
-                                "Durum": "Açık"
-                            })
-
-            if use_mena:
-                with st.spinner("MENA ihaleleri taranıyor..."):
-                    tenders = fetch_mena_tenders(token_input)
-                    if tenders:
-                        raw_samples.append(("MENA", tenders[0]))
-                    for t in tenders:
-                        if "error" in t: st.error(t["error"])
-                        else:
-                            all_results.append({
-                                "Kaynak": "MENA İhale",
-                                "Talep / İhale": extract_field(t, ["title", "noticeTitle", "name", "description"]),
-                                "Miktar": extract_field(t, ["quantity", "estimatedValue", "budget", "value"]),
-                                "Ülke": extract_field(t, ["country", "countryName"], "Iraq"),
-                                "Son Teklif": extract_field(t, ["deadline", "closingDate", "submissionDeadline", "bidDeadline"]),
-                                "Alıcı / Kurum": extract_field(t, ["organization", "buyer", "procuringEntity", "agency"]),
-                                "Link": extract_field(t, ["url", "link", "noticeUrl", "detailUrl"]),
-                                "Durum": "Açık"
-                            })
-
-            if raw_samples:
-                with st.expander("🔎 Ham API Alanları (İlk Kayıtların Teşhisi)"):
-                    for label, sample in raw_samples:
-                        st.write(f"**{label} örnek alanlar:**")
-                        st.json(sample if isinstance(sample, dict) else {"raw": sample})
-
-            if all_results:
-                df_res = pd.DataFrame(all_results)
-                df_res["🎯 Eşleşen Niş Ürün"] = df_res["Talep / İhale"].apply(check_match)
-                df_res["Kaynak Tipi"] = df_res.apply(lambda row: classify_source(row["Kaynak"], row["Talep / İhale"]), axis=1)
-
-                matched_df = df_res[df_res["🎯 Eşleşen Niş Ürün"].notna()].copy()
-                unmatched_df = df_res[df_res["🎯 Eşleşen Niş Ürün"].isna()].copy()
-
-                st.session_state["radar_matched"] = matched_df
-                st.session_state["radar_other"] = unmatched_df
-
-                if not matched_df.empty:
-                    st.toast(f"🚨 {len(matched_df)} adet KOBİ niş eşleşmesi bulundu!", icon="🎯")
-                    st.success(f"🚨 **SİNYAL:** Niş ürünlerinizle eşleşen **{len(matched_df)}** talep bulundu! Aşağıdaki tabloda alıcı, miktar ve link bilgilerini kontrol edin.")
-                    st.subheader("🔥 Yüksek Potansiyelli Niş Eşleşmeler")
-                    st.dataframe(matched_df, use_container_width=True)
-                else:
-                    st.info("Taranan talepler arasında niş ürünlerinizle doğrudan eşleşen bir başlık bulunamadı. Kurumsal büyük ihaleler (okul mobilyası, trafo, yazılım vb.) filtrelendi.")
-
-                st.subheader("Diğer Talepler ve Kurumsal İhaleler")
-                st.caption("Bu liste KOBİ niş ürün odağınız dışındaki kurumsal/büyük ölçekli kayıtlardır.")
-                st.dataframe(unmatched_df, use_container_width=True)
+            terms = [t.strip() for t in search_terms.split(",") if t.strip()]
+            with st.spinner("İşletmeler taranıyor..."):
+                items, err = fetch_google_maps_leads(token, terms, location, max_places, lang)
+            if err:
+                st.error(err)
+            elif not items:
+                st.warning("Sonuç dönmedi. Konum adını veya Apify kotanızı kontrol edin.")
             else:
-                st.warning("Şu an talep bulunamadı veya API limiti doldu.")
+                new_rows = []
+                for it in items:
+                    phone_raw = it.get("phone") or it.get("phoneUnformatted") or ""
+                    phone_norm = normalize_phone(phone_raw, "963" if "Syria" in location or "سوريا" in location else "90")
+                    new_rows.append({
+                        "Firma": it.get("title", "-"),
+                        "Şehir": it.get("city", location),
+                        "Ülke": it.get("countryCode", "SY" if "Syria" in location else "TR"),
+                        "Kategori": it.get("categoryName", "-"),
+                        "Telefon": phone_norm,
+                        "Web Sitesi": it.get("website", ""),
+                        "Adres": it.get("address", ""),
+                        "Kaynak": "Google Maps (Apify)",
+                        "Öncelik": "",
+                        "Durum": "Yeni",
+                        "Not": "",
+                        "Son Temas": ""
+                    })
+                df_new = pd.DataFrame(new_rows)
+                combined = pd.concat([st.session_state["leads"], df_new], ignore_index=True)
+                combined = combined.drop_duplicates(subset=["Firma", "Telefon", "Adres"])
+                combined["Öncelik"] = combined.apply(score_lead, axis=1)
+                st.session_state["leads"] = combined
+                st.success(f"{len(df_new)} kayıt tarandı, mükerrerler ayıklandı. Toplam kayıt: {len(combined)}")
 
-    if not st.session_state["radar_matched"].empty and not st.button("🔄 Yeniden Tara", key="retrigger_info"):
-        st.subheader("💾 Son Tarama Eşleşmeleri")
-        st.dataframe(st.session_state["radar_matched"], use_container_width=True)
-
-    st.divider()
-    st.subheader("📝 Manuel Fırsat Ekle")
-    st.caption("Diğer platformlardan gördüğünüz talepleri ekleyin. Sistem başlığı niş ürünlerle eşleştirir.")
-
-    with st.form("manuel_form", clear_on_submit=True):
-        c1, c2 = st.columns(2)
-        with c1:
-            urun = st.text_input("Ürün / Talep Başlığı (İngilizce veya Türkçe)")
-            kaynak = st.text_input("Kaynak (ör. Toolmart, WhatsApp, Erbil Ticaret Odası)")
-        with c2:
-            miktar = st.text_input("Miktar")
-            son_tarih = st.date_input("Son Teklif Tarihi")
-        eklendi = st.form_submit_button("Fırsatı Kaydet ve Eşleştir")
-
-    if eklendi:
-        eslesme = check_match(urun)
-        st.session_state["manuel_firsatlar"].append({
-            "Kaynak": kaynak, "Ürün": urun, "Miktar": miktar,
-            "Son Teklif": str(son_tarih), "Eşleşme": eslesme if eslesme else "-"
-        })
-        if eslesme:
-            st.success(f"Fırsat eklendi. 🚨 **SİNYAL:** Bu talep '{eslesme}' ürününüzle eşleşiyor!")
-            st.balloons()
-        else:
-            st.success("Manuel talep eklendi (Doğrudan niş eşleşmesi bulunamadı).")
-
-    if st.session_state["manuel_firsatlar"]:
-        st.dataframe(pd.DataFrame(st.session_state["manuel_firsatlar"]), use_container_width=True)
+    st.dataframe(st.session_state["leads"], use_container_width=True)
 
 # =========================================================
-# TAB 3 — TİCARET VERİSİ
+# TAB 2 — LİSTE YÜKLE & NORMALLEŞTİR
 # =========================================================
-with tab_trade:
-    st.header("HS kodu ile Irak ithalatı ve Türkiye ihracatı")
+with tab_import:
+    st.header("Dış kaynaklı listeleri (Syria Directory, Ticaret Odası, Fuar) içe aktar")
+    st.markdown(
+        "Syria Directory uygulamasından veya ticaret odası/fuar listelerinden kopyaladığınız CSV/Excel dosyalarını yükleyin. "
+        "Sistem telefonları uluslararası formata çevirir, mükerrerleri temizler ve öncelik skoru atar."
+    )
+
+    uploaded = st.file_uploader("CSV veya Excel yükleyin", type=["csv", "xlsx"])
+    if uploaded:
+        try:
+            if uploaded.name.endswith(".csv"):
+                df_in = pd.read_csv(uploaded)
+            else:
+                df_in = pd.read_excel(uploaded)
+
+            st.write("Yüklenen sütunlar:", list(df_in.columns))
+            col_company = st.selectbox("Firma adı sütunu", df_in.columns, index=0)
+            col_phone = st.selectbox("Telefon sütunu", df_in.columns, index=min(1, len(df_in.columns)-1))
+            col_city = st.selectbox("Şehir sütunu (varsa)", ["Yok"] + list(df_in.columns))
+            default_cc = st.selectbox("Varsayılan ülke kodu", ["963 (Suriye)", "90 (Türkiye)"])
+
+            if st.button("📥 İçe Aktar ve Normalleştir"):
+                cc = "963" if default_cc.startswith("963") else "90"
+                rows = []
+                for _, r in df_in.iterrows():
+                    phone = normalize_phone(r.get(col_phone, ""), cc)
+                    city = r.get(col_city, "") if col_city != "Yok" else ""
+                    rows.append({
+                        "Firma": str(r.get(col_company, "")).strip(),
+                        "Şehir": str(city).strip(),
+                        "Ülke": "SY" if cc == "963" else "TR",
+                        "Kategori": "",
+                        "Telefon": phone,
+                        "Web Sitesi": "",
+                        "Adres": "",
+                        "Kaynak": f"Dosya: {uploaded.name}",
+                        "Öncelik": "",
+                        "Durum": "Yeni",
+                        "Not": "",
+                        "Son Temas": ""
+                    })
+                df_norm = pd.DataFrame(rows)
+                combined = pd.concat([st.session_state["leads"], df_norm], ignore_index=True)
+                combined = combined.drop_duplicates(subset=["Firma", "Telefon"])
+                combined["Öncelik"] = combined.apply(score_lead, axis=1)
+                st.session_state["leads"] = combined
+                st.success(f"Toplam benzersiz kayıt: {len(combined)}")
+        except Exception as e:
+            st.error(f"Dosya okunamadı: {e}")
+
+    st.subheader("Mevcut Lead Havuzu")
+    st.dataframe(st.session_state["leads"], use_container_width=True)
+
+# =========================================================
+# TAB 3 — WHATSAPP / ARAPÇA TEMAS MOTORU
+# =========================================================
+with tab_outreach:
+    st.header("Otomatik Arapça İlk Temas ve WhatsApp Başlatıcı")
     c1, c2, c3 = st.columns(3)
-    with c1: hs_code = st.text_input("HS kodu", value="581092", key="hs_input").strip()
-    with c2: start_year = st.selectbox("Başlangıç", list(range(2019, 2027)), index=2, key="sy")
-    with c3: end_year = st.selectbox("Bitiş", list(range(2019, 2027)), index=6, key="ey")
+    with c1:
+        my_name = st.text_input("Sizin adınız", value="Ahmet Yılmaz")
+        my_company = st.text_input("Firma adınız", value="Örnek İhracat A.Ş.")
+    with c2:
+        product = st.text_input("Ürün grubunuz", value="مواد التغليف والكرتون / Ambalaj")
+        custom_pitch = st.text_input("Özel Arapça tanıtım cümlesi (opsiyonel)", value="")
+    with c3:
+        filter_city = st.selectbox("Şehir filtresi", ["Tümü"] + sorted(st.session_state["leads"]["Şehir"].dropna().unique().tolist()))
 
-    valid = bool(re.fullmatch(r"\d{2}|\d{4}|\d{6}", hs_code))
-    if not valid: st.error("HS kodu 2, 4 veya 6 haneli olmalıdır.")
+    arabic_msg = generate_arabic_intro(my_name, my_company, product, custom_pitch=custom_pitch)
+    st.subheader("Üretilen Arapça İlk Temas Mesajı")
+    st.code(arabic_msg, language=None)
+    st.caption("Türkçe karşılığı: " + generate_turkish_translation(my_name, my_company, product))
 
-    if st.button("🔍 VERİYİ ÇEK", type="primary", use_container_width=True, disabled=not valid):
-        years = list(range(start_year, end_year + 1))
-        imp_rows, tr_rows, errors = [], [], []
-        prog = st.progress(0); status = st.empty()
-        total = len(years) * 2; done = 0
+    leads_df = st.session_state["leads"].copy()
+    if filter_city != "Tümü":
+        leads_df = leads_df[leads_df["Şehir"] == filter_city]
 
-        for y in years:
-            try:
-                status.write(f"{y}: Irak ithalatı...")
-                df_i = get_trade_data(IRAQ_CODE, y, hs_code, "M", WORLD_CODE)
-                imp_rows.append({"Yıl": y, "İthalat (USD)": safe_sum(df_i, "primaryValue"), "Ağırlık (kg)": safe_sum(df_i, "netWgt")})
-            except Exception as e:
-                errors.append(f"{y} ithalat: {e}")
-                imp_rows.append({"Yıl": y, "İthalat (USD)": None, "Ağırlık (kg)": None})
-            done += 1; prog.progress(done / total)
+    leads_df["WhatsApp Linki"] = leads_df["Telefon"].apply(lambda p: build_wa_link(p, arabic_msg))
 
-            try:
-                status.write(f"{y}: Türkiye ihracatı...")
-                df_t = get_trade_data(TURKEY_CODE, y, hs_code, "X", IRAQ_CODE)
-                tr_rows.append({"Yıl": y, "Türkiye İhracatı (USD)": safe_sum(df_t, "primaryValue"), "Ağırlık (kg)": safe_sum(df_t, "netWgt")})
-            except Exception as e:
-                errors.append(f"{y} Türkiye: {e}")
-                tr_rows.append({"Yıl": y, "Türkiye İhracatı (USD)": None, "Ağırlık (kg)": None})
-            done += 1; prog.progress(done / total)
+    st.subheader("Temas Listesi (Tek Tıkla WhatsApp)")
+    st.dataframe(
+        leads_df[["Firma", "Şehir", "Telefon", "Öncelik", "Durum", "WhatsApp Linki"]],
+        use_container_width=True,
+        column_config={
+            "WhatsApp Linki": st.column_config.LinkColumn("WhatsApp ile Aç")
+        }
+    )
 
-        status.success("Tamamlandı.")
-        st.session_state["imp_df"] = pd.DataFrame(imp_rows, columns=["Yıl", "İthalat (USD)", "Ağırlık (kg)"])
-        st.session_state["tr_df"] = pd.DataFrame(tr_rows, columns=["Yıl", "Türkiye İhracatı (USD)", "Ağırlık (kg)"])
-        st.session_state["hs_used"] = hs_code
-        st.session_state["research_errors"] = errors
+    if st.button("✅ Bu Listeyi 'WhatsApp Gönderildi' Olarak İşaretle"):
+        st.session_state["leads"]["Durum"] = st.session_state["leads"].apply(
+            lambda r: "WhatsApp gönderildi" if (filter_city == "Tümü" or r["Şehir"] == filter_city) and r["Telefon"] else r["Durum"],
+            axis=1
+        )
+        st.success("Durumlar güncellendi.")
 
-    if "imp_df" in st.session_state:
-        imp_df = st.session_state["imp_df"]; tr_df = st.session_state["tr_df"]; hs = st.session_state["hs_used"]
-        st.subheader(f"Sonuçlar: HS {hs}")
-        st.dataframe(imp_df, use_container_width=True)
-        imp_chart = imp_df.dropna(subset=["İthalat (USD)"])
-        if not imp_chart.empty:
-            st.plotly_chart(px.bar(imp_chart, x="Yıl", y="İthalat (USD)", title="Irak İthalatı"), use_container_width=True)
-        st.dataframe(tr_df, use_container_width=True)
-        tr_chart = tr_df.dropna(subset=["Türkiye İhracatı (USD)"])
-        if not tr_chart.empty:
-            st.plotly_chart(px.line(tr_chart, x="Yıl", y="Türkiye İhracatı (USD)", markers=True, title="Türkiye İhracatı"), use_container_width=True)
-        if st.session_state.get("re
+# =========================================================
+# TAB 4 — RESMİ KANAL TALEP YAZILARI
+# =========================================================
+with tab_official:
+    st.header("Ticaret Odası, Suriye Masası ve Müşavirlik İçin Hazır Talep Yazıları")
+    st.write("Aşağıdaki kurumlara doğrudan gönderebileceğiniz Arapça/Türkçe taslaklar üretilir.")
+
+    sector = st.text_input("Hedef sektörünüz", value="Ambalaj ve gıda ambalajı")
+    city_target = st.selectbox("Hedef şehir", ["Şam", "Halep", "Humus", "Kilis", "Gaziantep"])
+
+    tr_template = (
+        f"Sayın Yetkili,\n\n"
+        f"Firmamız {my_company}, {sector} alanında üretim ve ihracat yapmaktadır. "
+        f"{city_target} bölgesinde ithalat ve toptan dağıtım yapan küçük ve orta ölçekli üyelerinizin / işletmelerin "
+        f"iletişim listesini paylaşabilir misiniz?\n\n"
+        f"Saygılarımızla,\n{my_name} - {my_company}"
+    )
+
+    ar_template = (
+        f"تحية طيبة،\n\n"
+        f"نحن شركة {my_company} المتخصصة في مجال {sector} في تركيا. "
+        f"نرجو تزويدنا بقائمة تواصل للشركات الصغيرة والمتوسطة العاملة في مجال الاستيراد والتوزيع بالجملة في {city_target}.\n\n"
+        f"مع خالص التقدير،\n{my_name} - {my_company}"
+    )
+
+    st.subheader("Arapça Taslak")
+    st.code(ar_template, language=None)
+    st.subheader("Türkçe Taslak")
+    st.code(tr_template, language=None)
+
+    st.subheader("Kurum İletişim Bilgileri")
+    st.markdown("""
+- **Gaziantep Ticaret Odası — Suriye Masası:** Ahmet Halil · +90 531 884 92 45 · ahmethalil@gto.org.tr
+- **Kilis Ticaret ve Sanayi Odası (KİTSO):** 0348 813 99 74
+- **Suriye Ticaret Odaları Federasyonu:** https://fedcommsyr.sy
+- **T.C. Şam Ticaret Müşavirliği:** sam@ticaret.gov.tr · +963 936 101 152
+- **Aracı firmalar:** MEDENIA, EL RIDVAN
+""")
+
+# =========================================================
+# TAB 5 — TAKİP & RAPOR
+# =========================================================
+with tab_report:
+    st.header("Lead Takip ve Dışa Aktarma")
+    edited = st.data_editor(
+        st.session_state["leads"],
+        num_rows="dynamic",
+        use_container_width=True,
+        key="leads_editor"
+    )
+    st.session_state["leads"] = edited
+
+    csv_bytes = st.session_state["leads"].to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        "⬇️ Lead Listesini CSV İndir",
+        data=csv_bytes,
+        file_name="suriye_kobi_lead_listesi.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    if st.button("🗑️ Tüm Lead Havuzunu Temizle"):
+        st.session_state["leads"] = pd.DataFrame(columns=st.session_state["leads"].columns)
+        st.rerun()
