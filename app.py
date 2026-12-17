@@ -1,5 +1,5 @@
 # app.py - PARÇA 1
-# API Anahtarsız Suriye/Sınır (Gaziantep & Kilis) KOBİ Alıcı ve Otomatik Mesaj Sistemi
+# API Anahtarsız, Çoklu Sunucu Destekli Suriye/Sınır (Gaziantep & Kilis) KOBİ Sistemi
 
 import streamlit as st
 import pandas as pd
@@ -11,10 +11,21 @@ import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from urllib.parse import quote
+from datetime import date
 
 st.set_page_config(page_title="Gaziantep & Kilis KOBİ Sistemi", page_icon="🤝", layout="wide")
 
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# =========================================================
+# YEDEK OVERPASS SUNUCULARI
+# =========================================================
+OVERPASS_ENDPOINTS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+]
 
 # =========================================================
 # YARDIMCI FONKSİYONLAR
@@ -26,7 +37,6 @@ def normalize_phone(raw_phone, default_cc="90"):
     digits = re.sub(r"\D", "", str(raw_phone))
     if not digits:
         return ""
-
     # Türkiye (+90)
     if digits.startswith("90") and len(digits) >= 12:
         return "+" + digits
@@ -34,7 +44,6 @@ def normalize_phone(raw_phone, default_cc="90"):
         return "+90" + digits[1:]
     if len(digits) == 10 and digits.startswith("5"):
         return "+90" + digits
-
     # Suriye (+963)
     if digits.startswith("963"):
         return "+" + digits
@@ -45,7 +54,6 @@ def normalize_phone(raw_phone, default_cc="90"):
             return "+963" + digits[1:]
         if len(digits) >= 8:
             return "+963" + digits
-
     return "+" + digits
 
 
@@ -58,17 +66,9 @@ def build_wa_link(phone, message):
     return f"https://wa.me/{clean}?text={quote(message)}"
 
 
-def build_mailto_link(email, subject, body):
-    if not email:
-        return ""
-    return f"mailto:{email}?subject={quote(subject)}&body={quote(body)}"
-
-
 def generate_messages(company_name, my_name, my_firm, product_tr, product_ar, city=""):
-    """Hem Arapça hem Türkçe otomatik mesaj üretir."""
     city_ar = f" في {city}" if city else ""
     city_tr = f" ({city})" if city else ""
-
     msg_ar = (
         f"السلام عليكم شركة {company_name}،\n"
         f"أنا {my_name} من شركة {my_firm} في تركيا{city_ar}.\n"
@@ -103,13 +103,7 @@ def score_lead(row):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_osm_leads(keywords, max_results=40):
-    """
-    OpenStreetMap Overpass API (API anahtarı gerektirmez).
-    Gaziantep ve Kilis sınır hattındaki toptancı, ithalatçı, mağaza ve ofisleri çeker.
-    """
-    # Gaziantep & Kilis sınır hattı koordinat kutusu (Güney, Batı, Kuzey, Doğu)
-    bbox = "36.65,36.95,37.25,37.65"
-
+    bbox = "36.65,36.95,37.25,37.65"  # Gaziantep & Kilis sınır hattı
     query = f"""
     [out:json][timeout:25];
     (
@@ -121,37 +115,45 @@ def fetch_osm_leads(keywords, max_results=40):
     );
     out center tags {max_results};
     """
+    headers = {
+        "User-Agent": "GaziantepKilisKobiApp/1.0 (contact: info@example.com)",
+        "Referer": "https://gaziantepkilis-kobi.streamlit.app/"
+    }
 
-    try:
-        resp = requests.post(OVERPASS_URL, data={"data": query}, timeout=35)
-        resp.raise_for_status()
-        elements = resp.json().get("elements", [])
-    except Exception as e:
-        return [], f"Overpass API hatası: {e}"
+    last_error = None
+    for endpoint in OVERPASS_ENDPOINTS:
+        try:
+            resp = requests.post(
+                endpoint,
+                data={"data": query},
+                headers=headers,
+                timeout=35
+            )
+            resp.raise_for_status()
+            elements = resp.json().get("elements", [])
+            if elements:
+                break
+        except Exception as e:
+            last_error = e
+            continue
+    else:
+        return [], f"Tüm Overpass sunucuları başarısız oldu. Son hata: {last_error}"
 
     kw_list = [k.strip().lower() for k in keywords.split(",") if k.strip()]
     rows = []
-
     for el in elements:
         tags = el.get("tags", {})
         name = tags.get("name", "") or tags.get("operator", "")
         if not name:
             continue
-
         combined_text = " ".join([
-            name,
-            tags.get("shop", ""),
-            tags.get("office", ""),
-            tags.get("craft", ""),
-            tags.get("industrial", ""),
+            name, tags.get("shop", ""), tags.get("office", ""),
+            tags.get("craft", ""), tags.get("industrial", ""),
             tags.get("description", "")
         ]).lower()
-
         if kw_list and not any(k in combined_text for k in kw_list):
-            # Eğer anahtar kelime eşleşmezse yine de toptancı/ithalatçı etiketi varsa al
             if not any(w in combined_text for w in ["wholesale", "toptan", "import", "export", "trade", "market"]):
                 continue
-
         phone = tags.get("phone") or tags.get("contact:phone") or tags.get("mobile") or ""
         email = tags.get("email") or tags.get("contact:email") or ""
         website = tags.get("website") or tags.get("contact:website") or ""
@@ -159,7 +161,6 @@ def fetch_osm_leads(keywords, max_results=40):
         street = tags.get("addr:street", "")
         house = tags.get("addr:housenumber", "")
         address = f"{street} {house}".strip()
-
         rows.append({
             "Firma": name,
             "Şehir": city,
@@ -179,14 +180,11 @@ def fetch_osm_leads(keywords, max_results=40):
         df = df.drop_duplicates(subset=["Firma", "Telefon", "E-posta", "Adres"])
         df["Öncelik"] = df.apply(score_lead, axis=1)
         df = df.sort_values(by="Öncelik", ascending=False)
-
     return df.to_dict("records"), None
-
 
 # =========================================================
 # SESSION STATE
 # =========================================================
-
 if "leads" not in st.session_state:
     st.session_state["leads"] = pd.DataFrame(columns=[
         "Firma", "Şehir", "Kategori", "Telefon", "E-posta", "Web Sitesi",
@@ -212,9 +210,8 @@ with tab_find:
     st.info(
         "Bu bölüm OpenStreetMap verisini kullanır; API anahtarı veya ücret gerektirmez. "
         "Gaziantep ve Kilis'teki toptancılar, ticaret ofisleri, gıda/tekstil/ambalaj işletmeleri taranır. "
-        "Not: Kayıtlı telefon/e-posta sayısı bölgeye göre değişebilir; eksik kalan firmaları WhatsApp mesajıyla teyit edin."
+        "Sistem, ana sunucu yanıt vermezse otomatik olarak yedek sunucuları dener."
     )
-
     c1, c2 = st.columns([2, 1])
     with c1:
         keywords = st.text_input(
@@ -225,7 +222,7 @@ with tab_find:
         max_res = st.slider("Maksimum kayıt", 20, 100, 50)
 
     if st.button("🚀 Gaziantep & Kilis İşletmelerini Çek", type="primary", use_container_width=True):
-        with st.spinner("OpenStreetMap üzerinden sınır hattı taranıyor..."):
+        with st.spinner("OpenStreetMap üzerinden sınır hattı taranıyor (yedek sunucular denenecek)..."):
             records, err = fetch_osm_leads(keywords, max_res)
         if err:
             st.error(err)
@@ -247,7 +244,6 @@ with tab_find:
 with tab_import:
     st.header("Elinizdeki veya Saha Listelerini Sisteme Yükle")
     st.write("Kilis Murtaza Caddesi, Gaziantep Toptancılar Sitesi veya ticaret odası listelerini CSV/Excel olarak yükleyin.")
-
     uploaded = st.file_uploader("CSV veya Excel dosyası", type=["csv", "xlsx"])
     if uploaded:
         try:
@@ -258,7 +254,6 @@ with tab_import:
             col_phone = c2.selectbox("Telefon", cols, index=min(1, len(cols)-1))
             col_email = c3.selectbox("E-posta", ["Yok"] + cols)
             col_city = c4.selectbox("Şehir", ["Yok"] + cols)
-
             if st.button("📥 Listeyi Sisteme Aktar"):
                 rows = []
                 for _, r in df_in.iterrows():
@@ -310,7 +305,6 @@ with tab_import:
 with tab_outreach:
     st.header("Otomatik Mesaj Hazırlama ve Gönderim Merkezi")
     st.caption("Sistem tüm firmalar için Arapça ve Türkçe mesajları otomatik hazırlar. WhatsApp tek tıkla açılır; E-postaları SMTP ile toplu gönderebilirsiniz.")
-
     c1, c2, c3 = st.columns(3)
     with c1:
         my_name = st.text_input("Adınız Soyadınız", value="Ahmet Yılmaz")
@@ -325,30 +319,23 @@ with tab_outreach:
     if filter_city != "Tümü":
         leads_df = leads_df[leads_df["Şehir"] == filter_city]
 
-    # Her firma için mesajları otomatik üret
-    msg_ar_list, msg_tr_list, wa_links, mail_links = [], [], [], []
+    msg_ar_list, msg_tr_list, wa_links = [], [], []
     subject_common = f"İş Birliği Teklifi - {my_firm}"
-
     for _, row in leads_df.iterrows():
         m_ar, m_tr = generate_messages(row["Firma"], my_name, my_firm, product_tr, product_ar, row["Şehir"])
         msg_ar_list.append(m_ar)
         msg_tr_list.append(m_tr)
         wa_links.append(build_wa_link(row["Telefon"], m_ar))
-        mail_links.append(build_mailto_link(row["E-posta"], subject_common, m_tr))
 
     leads_df["Hazır Mesaj (Arapça)"] = msg_ar_list
     leads_df["Hazır Mesaj (Türkçe)"] = msg_tr_list
     leads_df["WhatsApp Gönder"] = wa_links
-    leads_df["E-posta Gönder"] = mail_links
 
     st.subheader("Tüm Firmalar İçin Otomatik Hazırlanan Mesajlar ve Bağlantılar")
     st.dataframe(
-        leads_df[["Firma", "Şehir", "Telefon", "E-posta", "WhatsApp Gönder", "E-posta Gönder", "Hazır Mesaj (Arapça)"]],
+        leads_df[["Firma", "Şehir", "Telefon", "E-posta", "WhatsApp Gönder", "Hazır Mesaj (Arapça)"]],
         use_container_width=True,
-        column_config={
-            "WhatsApp Gönder": st.column_config.LinkColumn("WhatsApp ile Aç"),
-            "E-posta Gönder": st.column_config.LinkColumn("E-posta Uygulamasında Aç")
-        }
+        column_config={"WhatsApp Gönder": st.column_config.LinkColumn("WhatsApp ile Aç")}
     )
 
     st.divider()
@@ -360,10 +347,8 @@ with tab_outreach:
         smtp_user = sc3.text_input("Gönderen E-posta Adresiniz")
         smtp_pass = st.text_input("Uygulama Şifresi (App Password)", type="password")
         send_lang = st.radio("E-posta Dili", ["Arapça", "Türkçe"], horizontal=True)
-
         valid_emails_df = leads_df[leads_df["E-posta"].str.contains("@", na=False)]
         st.write(f"Geçerli e-posta adresi bulunan firma sayısı: **{len(valid_emails_df)}**")
-
         if st.button("🚀 Seçili Firmalara Otomatik E-posta Gönder"):
             if not (smtp_user and smtp_pass):
                 st.warning("E-posta ve uygulama şifresi gerekli.")
@@ -428,7 +413,6 @@ with tab_report:
     st.header("Takip Panosu ve Dışa Aktarma")
     edited = st.data_editor(st.session_state["leads"], num_rows="dynamic", use_container_width=True, key="final_editor")
     st.session_state["leads"] = edited
-
     st.download_button(
         "⬇️ Tüm Listeyi CSV İndir",
         data=st.session_state["leads"].to_csv(index=False).encode("utf-8-sig"),
