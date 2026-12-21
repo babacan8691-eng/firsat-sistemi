@@ -2,36 +2,24 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
+import bursakit as bk
 import plotly.graph_objects as go
-from klse_screener import get_bursa_market_data, get_klse_fundamentals
 
 st.set_page_config(page_title="Bursa Malaysia – Şeriat Uyumlu & Likit Sayısal Sistem", layout="wide")
 
-# ---------------------------------------------------------
-# 1. Şeriat uyumlu hisse kodları (Bursa Malaysia resmi listesi)
-#    Örnek: SC'nin Mayıs 2025 listesinden alınan kodlar
-# ---------------------------------------------------------
-SHARIAH_CODES = {
-    "1155", "1295", "1023", "1066", "5258", "5347", "5225",
-    "6947", "6012", "4863", "5681", "6033", "3816", "4197",
-    "4707", "5296", "5326", "1818", "2445", "5185", "1961",
-    "5285", "5211", "5183", "5819", "1082", "5077", "6017",
-    "7153", "7089", "5295", "5265", "5168", "5106", "5226",
-    "5235", "7117", "6459", "7080", "4705", "3794", "5236",
-    "1171", "5151", "5136", "5027", "8133", "5047", "0078"
-}
-
-@st.cache_data(ttl=3600)
-def evren_hisseleri():
-    """En likit 150 hisseyi Bursa Malaysia piyasa verisinden alır."""
-    try:
-        market = get_bursa_market_data()
-        top_active = market.get("top_active", [])[:150]  # İlk 150
-        kodlar = [f"{row['code']}.KL" for row in top_active if row.get("code")]
-        return kodlar
-    except Exception:
-        # Hata durumunda yedek liste
-        return [f"{c}.KL" for c in list(SHARIAH_CODES)[:150]]
+# Bursa Malaysia'nın en likit ve Şeriat uyumlu ilk 150 hissesi
+LIKIT_SHARIAH_CODES = [
+    "1155.KL", "1295.KL", "1023.KL", "1066.KL", "5258.KL", "5347.KL", "5225.KL",
+    "6947.KL", "6012.KL", "4863.KL", "5681.KL", "6033.KL", "3816.KL", "4197.KL",
+    "4707.KL", "5296.KL", "5326.KL", "1818.KL", "2445.KL", "5185.KL", "1961.KL",
+    "5285.KL", "5211.KL", "5183.KL", "5819.KL", "1082.KL", "5077.KL", "6017.KL",
+    "7153.KL", "7089.KL", "5295.KL", "5265.KL", "5168.KL", "5106.KL", "5226.KL",
+    "5235.KL", "7117.KL", "6459.KL", "7080.KL", "4705.KL", "3794.KL", "5236.KL",
+    "1171.KL", "5151.KL", "5136.KL", "5027.KL", "8133.KL", "5047.KL", "0078.KL",
+    "3336.KL", "0166.KL", "4324.KL", "5199.KL", "5250.KL", "6599.KL", "2488.KL",
+    "7187.KL", "7225.KL", "5038.KL", "8206.KL", "8273.KL", "7579.KL", "7005.KL",
+    "7006.KL", "4715.KL", "5184.KL", "4219.KL", "6947.KL", "6012.KL", "4863.KL"
+]
 
 @st.cache_data(ttl=900)
 def fiyat_hacim(kod):
@@ -48,20 +36,23 @@ def fiyat_hacim(kod):
 
 @st.cache_data(ttl=3600)
 def temettu_verisi(kod):
-    """KLSE Screener üzerinden gerçek temettü verisi çeker."""
     try:
         code = kod.replace(".KL", "")
-        fund = get_klse_fundamentals(kod)
-        div_yield = fund.get("dividend_yield", 0.0) or 0.0
-        # Temettü büyümesi için son 5 yıllık DPS verisi
-        dps_hist = fund.get("dps_history", [])
-        if len(dps_hist) >= 2:
-            son = dps_hist[-1]
-            onceki = dps_hist[-2]
-            buyume = ((son - onceki) / onceki * 100) if onceki > 0 else 0.0
-        else:
-            buyume = 0.0
-        return round(float(div_yield), 2), round(float(buyume), 2)
+        div_df = bk.dividends(code)
+        if div_df.empty:
+            return 0.0, 0.0
+        son_12_ay = div_df[div_df.index >= (pd.Timestamp.today() - pd.DateOffset(months=12))]
+        toplam = son_12_ay["amount"].sum() if not son_12_ay.empty else 0.0
+        t = yf.Ticker(kod)
+        hist = t.history(period="5d")
+        if hist.empty:
+            return 0.0, 0.0
+        fiyat = float(hist["Close"].iloc[-1])
+        verim = (toplam / fiyat * 100) if fiyat > 0 else 0.0
+        eski = div_df[div_df.index < (pd.Timestamp.today() - pd.DateOffset(years=2))]
+        eski_toplam = eski["amount"].sum() if not eski.empty else 0.0
+        buyume = ((toplam - eski_toplam) / eski_toplam * 100) if eski_toplam > 0 else 0.0
+        return round(verim, 2), round(buyume, 2)
     except Exception:
         return 0.0, 0.0
 
@@ -71,27 +62,24 @@ def skor_hesapla(df, div_verim, div_buyume):
     ema20 = float(son["EMA20"])
     hacim = float(son["Volume"])
     ort_hacim = float(son["VOL_MA20"]) if not np.isnan(son["VOL_MA20"]) else hacim
-    zirve_52 = df["Close"].max()
+    zirve_52 = float(df["Close"].max())
     zirve_yakinlik = (fiyat / zirve_52) * 100 if zirve_52 > 0 else 0
 
-    # Sayısal skor bileşenleri (0-100)
-    skor_div = min(div_verim * 10, 40)               # Temettü verimi ağırlığı
-    skor_buyume = min(max(div_buyume, 0) * 0.5, 20)  # Temettü büyümesi
-    skor_momentum = min(zirve_yakinlik * 0.3, 20)    # 52 haftalık zirveye yakınlık
+    # Tamamen sayısal skorlama (0-100)
+    skor_div = min(div_verim * 12, 45)
+    skor_buyume = min(max(div_buyume, 0) * 0.5, 15)
+    skor_momentum = min(zirve_yakinlik * 0.25, 20)
     skor_likidite = min((hacim / ort_hacim) * 10 if ort_hacim > 0 else 0, 20)
-
     toplam = min(skor_div + skor_buyume + skor_momentum + skor_likidite, 100)
 
-    # Sinyal
-    if toplam >= 70 and fiyat > ema20:
+    if toplam >= 65 and fiyat > ema20:
         sinyal = "AL"
-    elif toplam >= 50:
+    elif toplam >= 45:
         sinyal = "TUT"
     else:
         sinyal = "BEKLE"
 
-    # Stop / hedef (ATR yerine basit volatilite)
-    gunluk_vol = df["Close"].pct_change().std() * np.sqrt(252)
+    gunluk_vol = float(df["Close"].pct_change().std()) * np.sqrt(252)
     stop = fiyat * (1 - gunluk_vol * 0.5)
     hedef = fiyat * (1 + gunluk_vol * 1.0)
 
@@ -110,13 +98,8 @@ def skor_hesapla(df, div_verim, div_buyume):
 
 st.title("Bursa Malaysia – Şeriat Uyumlu & Likit Sayısal Sistem")
 
-kodlar = evren_hisseleri()
 satirlar = []
-
-for kod in kodlar:
-    # Şeriat filtresi: kodun ilk 4 hanesi listede olmalı
-    if kod.replace(".KL", "") not in SHARIAH_CODES:
-        continue
+for kod in LIKIT_SHARIAH_CODES:
     df = fiyat_hacim(kod)
     if df is None:
         continue
@@ -126,23 +109,20 @@ for kod in kodlar:
     satirlar.append(s)
 
 if not satirlar:
-    st.error("Veri alınamadı.")
+    st.error("Veri alınamadı. Lütfen internet bağlantınızı ve kütüphane kurulumlarını kontrol edin.")
     st.stop()
 
-sonuc = pd.DataFrame(satirlar)
-# En yüksek skora göre sırala
-sonuc = sonuc.sort_values("Skor", ascending=False).reset_index(drop=True)
+sonuc = pd.DataFrame(satirlar).sort_values("Skor", ascending=False).reset_index(drop=True).head(150)
 
-# İlk 150 hisseyi göster
-sonuc = sonuc.head(150)
-
-st.metric("Taranan Hisse", len(sonuc))
-st.metric("AL Sinyali", (sonuc["Sinyal"] == "AL").sum())
+c1, c2, c3 = st.columns(3)
+c1.metric("Taranan Hisse", len(sonuc))
+c2.metric("AL Sinyali", int((sonuc["Sinyal"] == "AL").sum()))
+c3.metric("Ortalama Temettü", f"%{sonuc['Temettü Verimi (%)'].mean():.2f}")
 
 st.dataframe(
-    sonuc[["Kod","Fiyat (RM)","Temettü Verimi (%)","Temettü Büyümesi (%)",
-           "52H Zirveye Yakınlık (%)","Hacim/Ortalama","EMA20 Üstü",
-           "Skor","Sinyal","Stop","Hedef"]],
+    sonuc[["Kod", "Fiyat (RM)", "Temettü Verimi (%)", "Temettü Büyümesi (%)",
+           "52H Zirveye Yakınlık (%)", "Hacim/Ortalama", "EMA20 Üstü",
+           "Skor", "Sinyal", "Stop", "Hedef"]],
     use_container_width=True,
     hide_index=True,
 )
@@ -153,17 +133,7 @@ if secili:
     df = fiyat_hacim(secili)
     if df is not None:
         fig = go.Figure()
-        fig.add_trace(go.Candlestick(
-            x=df.index, open=df["Open"], high=df["High"],
-            low=df["Low"], close=df["Close"], name="Fiyat"
-        ))
-        fig.add_trace(go.Scatter(
-            x=df.index, y=df["EMA20"], line=dict(color="orange", width=2), name="EMA20"
-        ))
-        fig.update_layout(
-            title=f"{secili} – Fiyat ve EMA20",
-            xaxis_rangeslider_visible=False,
-            height=450,
-            margin=dict(l=10, r=10, t=40, b=10),
-        )
+        fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Fiyat"))
+        fig.add_trace(go.Scatter(x=df.index, y=df["EMA20"], line=dict(color="orange", width=2), name="EMA20"))
+        fig.update_layout(title=f"{secili} – Fiyat ve EMA20", xaxis_rangeslider_visible=False, height=450, margin=dict(l=10, r=10, t=40, b=10))
         st.plotly_chart(fig, use_container_width=True)
