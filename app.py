@@ -2,31 +2,36 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import bursakit as bk
 import plotly.graph_objects as go
+from klse_screener import get_bursa_market_data, get_klse_fundamentals
 
-st.set_page_config(page_title="Bursa Malaysia – Şeriat Uyumlu & Likit Sistem", layout="wide")
+st.set_page_config(page_title="Bursa Malaysia – Şeriat Uyumlu & Likit Sayısal Sistem", layout="wide")
 
 # ---------------------------------------------------------
-# 1. Şeriat uyumlu + yüksek likiditeli hisse evreni
-#    (İlk 150 hisse otomatik olarak likiditeye göre sıralanır)
+# 1. Şeriat uyumlu hisse kodları (Bursa Malaysia resmi listesi)
+#    Örnek: SC'nin Mayıs 2025 listesinden alınan kodlar
 # ---------------------------------------------------------
+SHARIAH_CODES = {
+    "1155", "1295", "1023", "1066", "5258", "5347", "5225",
+    "6947", "6012", "4863", "5681", "6033", "3816", "4197",
+    "4707", "5296", "5326", "1818", "2445", "5185", "1961",
+    "5285", "5211", "5183", "5819", "1082", "5077", "6017",
+    "7153", "7089", "5295", "5265", "5168", "5106", "5226",
+    "5235", "7117", "6459", "7080", "4705", "3794", "5236",
+    "1171", "5151", "5136", "5027", "8133", "5047", "0078"
+}
+
 @st.cache_data(ttl=3600)
 def evren_hisseleri():
-    # Bursa Malaysia'nın en likit Şeriat uyumlu hisseleri
-    # (Örnek liste – sistem likiditeye göre otomatik sıralayacak)
-    kodlar = [
-        "1155.KL","1295.KL","1023.KL","1066.KL","5258.KL",
-        "5347.KL","5225.KL","6947.KL","6012.KL","4863.KL",
-        "5681.KL","6033.KL","3816.KL","4197.KL","4707.KL",
-        "5296.KL","5326.KL","1818.KL","2445.KL","5185.KL",
-        "1961.KL","5285.KL","5211.KL","5183.KL","5819.KL",
-        "1082.KL","5077.KL","6017.KL","7153.KL","7089.KL",
-        "5295.KL","5265.KL","5168.KL","5106.KL","5226.KL",
-        "5235.KL","7117.KL","6459.KL","7080.KL","4705.KL"
-    ]
-    # Daha fazla kod eklenebilir; sistem bunları likiditeye göre sıralayacak
-    return kodlar
+    """En likit 150 hisseyi Bursa Malaysia piyasa verisinden alır."""
+    try:
+        market = get_bursa_market_data()
+        top_active = market.get("top_active", [])[:150]  # İlk 150
+        kodlar = [f"{row['code']}.KL" for row in top_active if row.get("code")]
+        return kodlar
+    except Exception:
+        # Hata durumunda yedek liste
+        return [f"{c}.KL" for c in list(SHARIAH_CODES)[:150]]
 
 @st.cache_data(ttl=900)
 def fiyat_hacim(kod):
@@ -43,22 +48,20 @@ def fiyat_hacim(kod):
 
 @st.cache_data(ttl=3600)
 def temettu_verisi(kod):
+    """KLSE Screener üzerinden gerçek temettü verisi çeker."""
     try:
-        # bursakit ile güvenilir temettü verisi
-        div_df = bk.dividends(kod.replace(".KL", ""))
-        if div_df.empty:
-            return 0.0, 0.0
-        son_12_ay = div_df[div_df.index >= (pd.Timestamp.today() - pd.DateOffset(months=12))]
-        toplam_temettu = son_12_ay["amount"].sum() if not son_12_ay.empty else 0.0
-        # Güncel fiyatı al
-        t = yf.Ticker(kod)
-        fiyat = t.history(period="5d")["Close"].iloc[-1]
-        verim = (toplam_temettu / fiyat * 100) if fiyat > 0 else 0.0
-        # Temettü büyümesi (son 2 yıl)
-        eski = div_df[div_df.index < (pd.Timestamp.today() - pd.DateOffset(years=2))]
-        eski_toplam = eski["amount"].sum() if not eski.empty else 0.0
-        buyume = ((toplam_temettu - eski_toplam) / eski_toplam * 100) if eski_toplam > 0 else 0.0
-        return round(verim, 2), round(buyume, 2)
+        code = kod.replace(".KL", "")
+        fund = get_klse_fundamentals(kod)
+        div_yield = fund.get("dividend_yield", 0.0) or 0.0
+        # Temettü büyümesi için son 5 yıllık DPS verisi
+        dps_hist = fund.get("dps_history", [])
+        if len(dps_hist) >= 2:
+            son = dps_hist[-1]
+            onceki = dps_hist[-2]
+            buyume = ((son - onceki) / onceki * 100) if onceki > 0 else 0.0
+        else:
+            buyume = 0.0
+        return round(float(div_yield), 2), round(float(buyume), 2)
     except Exception:
         return 0.0, 0.0
 
@@ -72,13 +75,12 @@ def skor_hesapla(df, div_verim, div_buyume):
     zirve_yakinlik = (fiyat / zirve_52) * 100 if zirve_52 > 0 else 0
 
     # Sayısal skor bileşenleri (0-100)
-    skor_div = min(div_verim * 10, 40)          # Temettü verimi ağırlığı
+    skor_div = min(div_verim * 10, 40)               # Temettü verimi ağırlığı
     skor_buyume = min(max(div_buyume, 0) * 0.5, 20)  # Temettü büyümesi
     skor_momentum = min(zirve_yakinlik * 0.3, 20)    # 52 haftalık zirveye yakınlık
     skor_likidite = min((hacim / ort_hacim) * 10 if ort_hacim > 0 else 0, 20)
 
-    toplam = skor_div + skor_buyume + skor_momentum + skor_likidite
-    toplam = min(toplam, 100)
+    toplam = min(skor_div + skor_buyume + skor_momentum + skor_likidite, 100)
 
     # Sinyal
     if toplam >= 70 and fiyat > ema20:
@@ -112,6 +114,9 @@ kodlar = evren_hisseleri()
 satirlar = []
 
 for kod in kodlar:
+    # Şeriat filtresi: kodun ilk 4 hanesi listede olmalı
+    if kod.replace(".KL", "") not in SHARIAH_CODES:
+        continue
     df = fiyat_hacim(kod)
     if df is None:
         continue
@@ -128,7 +133,7 @@ sonuc = pd.DataFrame(satirlar)
 # En yüksek skora göre sırala
 sonuc = sonuc.sort_values("Skor", ascending=False).reset_index(drop=True)
 
-# İlk 150 hisseyi göster (evren zaten 150'ye kadar)
+# İlk 150 hisseyi göster
 sonuc = sonuc.head(150)
 
 st.metric("Taranan Hisse", len(sonuc))
