@@ -4,10 +4,10 @@ import numpy as np
 import yfinance as yf
 import bursakit as bk
 import plotly.graph_objects as go
+from datetime import timedelta
 
 st.set_page_config(page_title="Bursa Malaysia – Şeriat Uyumlu & Likit Sayısal Sistem", layout="wide")
 
-# Bursa Malaysia'nın en likit Şeriat uyumlu hisseleri (genişletilmiş liste)
 LIKIT_SHARIAH_CODES = [
     "1155.KL", "1295.KL", "1023.KL", "1066.KL", "5258.KL", "5347.KL", "5225.KL",
     "6947.KL", "6012.KL", "4863.KL", "5681.KL", "6033.KL", "3816.KL", "4197.KL",
@@ -49,79 +49,56 @@ def fiyat_hacim(kod):
         return None
 
 @st.cache_data(ttl=3600)
-def temettu_verisi(kod):
-    """
-    Temettü verimi, büyümesi ve gelecekteki temettü tarihini döndürür.
-    Son temettü tarihi geçmişteyse, yfinance takviminden gelecek tarihi arar.
-    """
+def temettu_detay(kod):
     try:
         code = kod.replace(".KL", "")
         div_df = bk.dividends(code)
         if div_df.empty:
-            return 0.0, 0.0, "Veri yok"
+            return None
 
-        now = pd.Timestamp.today()
-        # Son 12 aylık temettüler
-        son_12 = div_df[(div_df.index >= now - pd.DateOffset(months=12)) & (div_df.index <= now)]
-        onceki_12 = div_df[(div_df.index >= now - pd.DateOffset(months=24)) & (div_df.index < now - pd.DateOffset(months=12))]
+        now = pd.Timestamp.today().normalize()
+        gelecek = div_df[div_df.index > now].copy()
+        if gelecek.empty:
+            return None
 
-        toplam = float(son_12["amount"].sum()) if not son_12.empty else 0.0
-        onceki_toplam = float(onceki_12["amount"].sum()) if not onceki_12.empty else 0.0
+        kayitlar = []
+        for tarih, row in gelecek.iterrows():
+            ex_date = tarih.strftime("%Y-%m-%d")
+            miktar = float(row["amount"])
 
-        # Güncel fiyat
-        t = yf.Ticker(kod)
-        hist = t.history(period="5d")
-        if hist.empty:
-            return 0.0, 0.0, "Fiyat yok"
-        fiyat = float(hist["Close"].iloc[-1])
-        verim = (toplam / fiyat * 100) if fiyat > 0 else 0.0
-
-        # Temettü büyümesi
-        if onceki_toplam > 0:
-            buyume = ((toplam - onceki_toplam) / onceki_toplam) * 100
-        else:
-            buyume = 0.0
-
-        # Gelecekteki temettü tarihini bul
-        gelecek_tarih = None
-
-        # 1) bursakit verisinde gelecekteki tarih var mı?
-        gelecek_div = div_df[div_df.index > now]
-        if not gelecek_div.empty:
-            gelecek_tarih = gelecek_div.index[0].strftime("%Y-%m-%d")
-
-        # 2) yfinance takviminden dene
-        if gelecek_tarih is None:
+            # Ödeme tarihini yfinance takviminden almayı dene
+            payment_date = None
             try:
+                t = yf.Ticker(kod)
                 cal = t.calendar
                 if isinstance(cal, dict) and "Dividend Date" in cal:
-                    div_date = cal["Dividend Date"]
-                    if div_date is not None:
-                        if isinstance(div_date, (int, float)):
-                            div_date = pd.to_datetime(div_date, unit="s")
+                    d = cal["Dividend Date"]
+                    if d is not None:
+                        if isinstance(d, (int, float)):
+                            d = pd.to_datetime(d, unit="s")
                         else:
-                            div_date = pd.to_datetime(div_date)
-                        if div_date > now:
-                            gelecek_tarih = div_date.strftime("%Y-%m-%d")
+                            d = pd.to_datetime(d)
+                        if d > now:
+                            payment_date = d.strftime("%Y-%m-%d")
             except Exception:
                 pass
 
-        # 3) Hala yoksa, son temettü tarihini göster ama uyarı ekle
-        if gelecek_tarih is None:
-            if not div_df.empty:
-                son_tarih = div_df.index[-1]
-                if son_tarih > now:
-                    gelecek_tarih = son_tarih.strftime("%Y-%m-%d")
-                else:
-                    gelecek_tarih = f"Geçmiş ({son_tarih.strftime('%Y-%m-%d')})"
-            else:
-                gelecek_tarih = "Bilinmiyor"
+            if payment_date is None:
+                # Tahmini ödeme tarihi: ex-date + 21 gün
+                tahmini = tarih + timedelta(days=21)
+                payment_date = tahmini.strftime("%Y-%m-%d") + " (Tahmini)"
 
-        return round(verim, 2), round(buyume, 2), gelecek_tarih
+            kayitlar.append({
+                "Ex-Date (Hak Kullanım)": ex_date,
+                "Ödeme Tarihi": payment_date,
+                "Temettü (RM)": miktar,
+            })
+
+        return pd.DataFrame(kayitlar)
     except Exception:
-        return 0.0, 0.0, "Hata"
+        return None
 
-def skor_hesapla(df, div_verim, div_buyume, temettu_tarihi):
+def skor_hesapla(df, div_verim, div_buyume):
     son = df.iloc[-1]
     fiyat = float(son["Close"])
     ema20 = float(son["EMA20"])
@@ -131,14 +108,12 @@ def skor_hesapla(df, div_verim, div_buyume, temettu_tarihi):
     zirve_yakinlik = (fiyat / zirve_52) * 100 if zirve_52 > 0 else 0
     hacim_orani = (hacim / ort_hacim) if ort_hacim > 0 else 0
 
-    # Sayısal skor (0-100)
     skor_div = min(div_verim * 12, 45)
     skor_buyume = min(max(div_buyume, 0) * 0.4, 15)
     skor_momentum = min(zirve_yakinlik * 0.25, 20)
     skor_likidite = min(hacim_orani * 10, 20)
     toplam = min(skor_div + skor_buyume + skor_momentum + skor_likidite, 100)
 
-    # Tüm kriterleri karşılama şartı
     tum_kriterler = (
         div_verim >= 3.0
         and div_buyume >= 0.0
@@ -154,7 +129,6 @@ def skor_hesapla(df, div_verim, div_buyume, temettu_tarihi):
     else:
         sinyal = "BEKLE"
 
-    # Kısa vade stop / hedef (günlük volatilite)
     gunluk_vol = float(df["Close"].pct_change().tail(20).std())
     if np.isnan(gunluk_vol) or gunluk_vol <= 0:
         gunluk_vol = 0.015
@@ -165,7 +139,6 @@ def skor_hesapla(df, div_verim, div_buyume, temettu_tarihi):
         "Fiyat (RM)": round(fiyat, 3),
         "Temettü Verimi (%)": div_verim,
         "Temettü Büyümesi (%)": div_buyume,
-        "Sonraki Temettü Tarihi": temettu_tarihi,
         "52H Zirveye Yakınlık (%)": round(zirve_yakinlik, 1),
         "Hacim/Ortalama": round(hacim_orani, 2),
         "EMA20 Üstü": "Evet" if fiyat > ema20 else "Hayır",
@@ -178,13 +151,37 @@ def skor_hesapla(df, div_verim, div_buyume, temettu_tarihi):
 
 st.title("Bursa Malaysia – Şeriat Uyumlu & Likit Sayısal Sistem")
 
+# Mevcut skorlama için temettü verisi
+@st.cache_data(ttl=3600)
+def temettu_verim_buyume(kod):
+    try:
+        code = kod.replace(".KL", "")
+        div_df = bk.dividends(code)
+        if div_df.empty:
+            return 0.0, 0.0
+        now = pd.Timestamp.today()
+        son_12 = div_df[(div_df.index >= now - pd.DateOffset(months=12)) & (div_df.index <= now)]
+        onceki_12 = div_df[(div_df.index >= now - pd.DateOffset(months=24)) & (div_df.index < now - pd.DateOffset(months=12))]
+        toplam = float(son_12["amount"].sum()) if not son_12.empty else 0.0
+        onceki = float(onceki_12["amount"].sum()) if not onceki_12.empty else 0.0
+        t = yf.Ticker(kod)
+        hist = t.history(period="5d")
+        if hist.empty:
+            return 0.0, 0.0
+        fiyat = float(hist["Close"].iloc[-1])
+        verim = (toplam / fiyat * 100) if fiyat > 0 else 0.0
+        buyume = ((toplam - onceki) / onceki * 100) if onceki > 0 else 0.0
+        return round(verim, 2), round(buyume, 2)
+    except Exception:
+        return 0.0, 0.0
+
 satirlar = []
 for kod in dict.fromkeys(LIKIT_SHARIAH_CODES):
     df = fiyat_hacim(kod)
     if df is None:
         continue
-    div_verim, div_buyume, temettu_tarihi = temettu_verisi(kod)
-    s = skor_hesapla(df, div_verim, div_buyume, temettu_tarihi)
+    div_verim, div_buyume = temettu_verim_buyume(kod)
+    s = skor_hesapla(df, div_verim, div_buyume)
     s["Kod"] = kod
     satirlar.append(s)
 
@@ -193,16 +190,12 @@ if not satirlar:
     st.stop()
 
 sonuc = pd.DataFrame(satirlar)
-
-# Sıralama: Tüm kriterleri karşılayanlar önce, sonra skor
 sonuc["Kriter_Oncelik"] = sonuc["Tüm Kriterler"].apply(lambda x: 0 if x == "Evet" else 1)
 sonuc = sonuc.sort_values(by=["Kriter_Oncelik", "Skor"], ascending=[True, False]).reset_index(drop=True)
 sonuc.insert(0, "Sıra", range(1, len(sonuc) + 1))
 
-# En uygun adayları kutucuklarda göster (1., 2., 3.)
 st.subheader("En Uygun Adaylar")
 uygunlar = sonuc[sonuc["Tüm Kriterler"] == "Evet"].head(3)
-
 if uygunlar.empty:
     uygunlar = sonuc.head(3)
 
@@ -213,7 +206,7 @@ for i, (_, row) in enumerate(uygunlar.iterrows()):
             st.markdown(f"### {i+1}. Aday: `{row['Kod']}`")
             st.write(f"**Skor:** {row['Skor']} | **Sinyal:** {row['Sinyal']}")
             st.write(f"**Fiyat:** RM {row['Fiyat (RM)']}")
-            st.write(f"**Temettü:** %{row['Temettü Verimi (%)']} (Sonraki Tarih: {row['Sonraki Temettü Tarihi']})")
+            st.write(f"**Temettü Verimi:** %{row['Temettü Verimi (%)']}")
             st.write(f"**Giriş / Stop / Hedef:** {row['Fiyat (RM)']} / {row['Stop']} / {row['Hedef']}")
 
 c1, c2, c3 = st.columns(3)
@@ -223,29 +216,27 @@ c3.metric("Ortalama Temettü", f"%{sonuc['Temettü Verimi (%)'].mean():.2f}")
 
 st.dataframe(
     sonuc[["Sıra", "Kod", "Sinyal", "Skor", "Tüm Kriterler", "Fiyat (RM)",
-           "Temettü Verimi (%)", "Sonraki Temettü Tarihi", "Temettü Büyümesi (%)",
+           "Temettü Verimi (%)", "Temettü Büyümesi (%)",
            "52H Zirveye Yakınlık (%)", "Hacim/Ortalama", "EMA20 Üstü", "Stop", "Hedef"]],
     use_container_width=True,
     hide_index=True,
 )
 
-st.subheader("Hisse Detayı")
+st.subheader("Ödenecek Temettü Tarihleri")
 secili = st.selectbox("Hisse Seç", sonuc["Kod"].tolist())
+
 if secili:
+    detay = temettu_detay(secili)
+    if detay is not None and not detay.empty:
+        st.write(f"**{secili}** için gelecekteki temettü ödemeleri:")
+        st.dataframe(detay, use_container_width=True, hide_index=True)
+    else:
+        st.info("Bu hisse için gelecekte planlanmış temettü ödemesi bulunamadı.")
+
     df = fiyat_hacim(secili)
     if df is not None:
         fig = go.Figure()
-        fig.add_trace(go.Candlestick(
-            x=df.index, open=df["Open"], high=df["High"],
-            low=df["Low"], close=df["Close"], name="Fiyat"
-        ))
-        fig.add_trace(go.Scatter(
-            x=df.index, y=df["EMA20"], line=dict(color="orange", width=2), name="EMA20"
-        ))
-        fig.update_layout(
-            title=f"{secili} – Fiyat ve EMA20",
-            xaxis_rangeslider_visible=False,
-            height=450,
-            margin=dict(l=10, r=10, t=40, b=10),
-        )
+        fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Fiyat"))
+        fig.add_trace(go.Scatter(x=df.index, y=df["EMA20"], line=dict(color="orange", width=2), name="EMA20"))
+        fig.update_layout(title=f"{secili} – Fiyat ve EMA20", xaxis_rangeslider_visible=False, height=450, margin=dict(l=10, r=10, t=40, b=10))
         st.plotly_chart(fig, use_container_width=True)
